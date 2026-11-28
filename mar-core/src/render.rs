@@ -224,6 +224,12 @@ impl GradePass {
         self.draw_torn(pass, grade, placement, time, linear_target, 0.0);
     }
 
+    /// The last uploaded camera image's luminance and its sampler, for
+    /// other passes that read the scene.
+    pub fn luma(&self) -> (gpu::TextureView, gpu::Sampler) {
+        (self.view, self.sampler)
+    }
+
     /// [`GradePass::draw`] with the picture torn, `tear` strong (0 for
     /// none), as a failing signal shows: only bands of rows thrown
     /// sideways, with a wave through them, are drawn, so over passthrough

@@ -2,7 +2,7 @@
 # Blade and Meganeura. `mar-core` is what every vision shares, `mar-shell`
 # the XR app they run in, and each vision is an app of its own.
 [workspace]
-members = ["mar-core", "mar-shell", "red-eye"]
+members = ["mar-core", "mar-shell", "red-eye", "code-sight"]
 resolver = "3"
 
 [workspace.package]

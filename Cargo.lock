@@ -417,6 +417,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "code-sight"
+version = "0.1.0"
+dependencies = [
+ "blade-graphics",
+ "blade-macros 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "bytemuck",
+ "image",
+ "log",
+ "mar-core",
+ "mar-shell",
+ "ndk-glue",
+]
+
+[[package]]
 name = "codespan-reporting"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

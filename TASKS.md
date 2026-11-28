@@ -347,3 +347,30 @@ The plan, as it was:
 - Check on the device: how stable the depth is frame to frame (jitter reads
   as marks swimming), and whether placement error over a few metres is
   tolerable.
+
+## 10. CodeSight: the world seen as code
+
+**Status: first prototype, running on the Quest at 72 Hz.** A second app,
+`code-sight`, on the same shell and core:
+- The compositor's passthrough is graded a dark green (`look::green_lut`).
+- Code rains over the whole view (`rain.rs`, `shaders/rain.wgsl`):
+  columns of glyphs, two drops a column at their own speeds. The camera
+  image modulates it: brighter and denser along edges and over light,
+  faint over flat dark, and edges also show as code between drops. Past
+  the camera's view, the rain falls faint.
+- The glyphs are our own: each is three to six strokes picked from a dozen
+  in its cell (bars, half-height uprights, slants), changing at their own
+  pace. No font, glyph set or footage from the film.
+- `examples/preview.rs` renders it over a photo; `tests/rain.rs` checks
+  that it is green and follows the scene.
+
+Next:
+- Draw the rain in the world, not over the camera image's plane: columns on
+  the room's surfaces from the headset's depth, so code runs down walls
+  and over objects in stereo, and holds still as the head turns.
+- People and objects as code: the detector and depth (RedEye's outline cut)
+  give silhouettes to fill with dense, bright code, and outlines to trace.
+- A boot of its own (the view filling with code), built on RedEye's
+  effects.
+- Tune on the headset: glyph size, density, how dark the world is, and the
+  cost (each cell samples the camera five times).

@@ -139,6 +139,11 @@ pub struct TrackerConfig {
     pub relabel_iou: f32,
     /// How much of a track's class vote each frame keeps, `0..1`.
     pub vote_decay: f32,
+    /// Overlap ([`Rect::overlap`]) at which a box of a track's class is the
+    /// same object boxed differently. The detector gives one object a
+    /// tight box and a loose one, or a box that suddenly grows or shrinks;
+    /// by IoU these are different objects, and each would start a track.
+    pub same_object: f32,
 }
 
 impl Default for TrackerConfig {
@@ -150,6 +155,7 @@ impl Default for TrackerConfig {
             smoothing: 0.6,
             relabel_iou: 0.6,
             vote_decay: 0.8,
+            same_object: 0.75,
         }
     }
 }
@@ -206,22 +212,24 @@ impl Tracker {
             }
             track_used[ti] = true;
             det_used[di] = true;
-            let det = &detections[di];
-            let track = &mut self.tracks[ti];
-            track.rect = track.rect.lerp(&det.rect, self.config.smoothing);
-            track.score = det.score;
-            track.hits += 1;
-            track.misses = 0;
-            let votes = self.votes.entry(track.id).or_default();
-            for vote in votes.iter_mut() {
-                vote.1 *= self.config.vote_decay;
+            self.observe(ti, &detections[di]);
+        }
+        // A second chance for a box that grew or shrank around its object:
+        // little overlap by IoU, but mostly inside the track's box, or
+        // holding it.
+        for (di, det) in detections.iter().enumerate() {
+            if det_used[di] {
+                continue;
             }
-            match votes.iter_mut().find(|v| v.0 == det.label) {
-                Some(vote) => vote.1 += det.score,
-                None => votes.push((det.label, det.score)),
-            }
-            if let Some(&(leader, _)) = votes.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
-                track.label = leader;
+            let best = (self.tracks.iter().enumerate())
+                .filter(|&(ti, t)| !track_used[ti] && t.label == det.label)
+                .map(|(ti, t)| (t.rect.overlap(&det.rect), ti))
+                .filter(|&(overlap, _)| overlap >= self.config.same_object)
+                .max_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, ti)) = best {
+                track_used[ti] = true;
+                det_used[di] = true;
+                self.observe(ti, det);
             }
         }
 
@@ -245,6 +253,13 @@ impl Tracker {
             if used || det.score < self.config.min_score {
                 continue;
             }
+            // A second box for an object already tracked starts nothing.
+            let same_object = self.config.same_object;
+            if (self.tracks.iter())
+                .any(|t| t.label == det.label && t.rect.overlap(&det.rect) >= same_object)
+            {
+                continue;
+            }
             self.votes
                 .insert(self.next_id, vec![(det.label, det.score)]);
             self.tracks.push(Track {
@@ -259,6 +274,26 @@ impl Tracker {
             self.next_id += 1;
         }
         &self.tracks
+    }
+
+    /// Move track `ti` with a detection of it.
+    fn observe(&mut self, ti: usize, det: &Detection) {
+        let track = &mut self.tracks[ti];
+        track.rect = track.rect.lerp(&det.rect, self.config.smoothing);
+        track.score = det.score;
+        track.hits += 1;
+        track.misses = 0;
+        let votes = self.votes.entry(track.id).or_default();
+        for vote in votes.iter_mut() {
+            vote.1 *= self.config.vote_decay;
+        }
+        match votes.iter_mut().find(|v| v.0 == det.label) {
+            Some(vote) => vote.1 += det.score,
+            None => votes.push((det.label, det.score)),
+        }
+        if let Some(&(leader, _)) = votes.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+            track.label = leader;
+        }
     }
 }
 
@@ -413,5 +448,42 @@ mod tests {
     fn weak_detections_do_not_spawn_tracks() {
         let mut tracker = Tracker::new(TrackerConfig::default());
         assert!(tracker.update(&[person(0.1, 0.1)]).is_empty());
+    }
+
+    fn boxed(rect: Rect) -> Detection {
+        Detection {
+            rect,
+            label: Label::PERSON,
+            score: 0.9,
+        }
+    }
+
+    #[test]
+    fn one_object_boxed_twice_is_one_track() {
+        let mut tracker = Tracker::new(TrackerConfig::default());
+        // A loose box and a tight one inside it: IoU 0.25, but one object.
+        let loose = Rect::new(0.2, 0.2, 0.8, 0.8);
+        let tight = Rect::new(0.35, 0.35, 0.65, 0.65);
+        assert!(loose.iou(&tight) < 0.3);
+        assert_eq!(tracker.update(&[boxed(loose), boxed(tight)]).len(), 1);
+        // Both again: still one, and it keeps being seen.
+        let tracks = tracker.update(&[boxed(tight), boxed(loose)]);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].hits, 2);
+        // Two people side by side are two.
+        let mut tracker = Tracker::new(TrackerConfig::default());
+        let pair = [person(0.1, 0.9), person(0.5, 0.9)];
+        assert_eq!(tracker.update(&pair).len(), 2);
+    }
+
+    #[test]
+    fn a_box_that_shrinks_around_its_object_keeps_the_track() {
+        let mut tracker = Tracker::new(TrackerConfig::default());
+        let id = tracker.update(&[boxed(Rect::new(0.2, 0.2, 0.8, 0.8))])[0].id;
+        // The detector suddenly boxes it much tighter: by IoU a stranger.
+        let tracks = tracker.update(&[boxed(Rect::new(0.4, 0.3, 0.6, 0.7))]);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, id);
+        assert_eq!(tracks[0].misses, 0);
     }
 }

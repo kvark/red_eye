@@ -70,6 +70,19 @@ impl Rect {
         if union > 0.0 { inter / union } else { 0.0 }
     }
 
+    /// How much of the smaller of the two boxes lies inside the other,
+    /// `0..=1`: 1 when one holds the other, however different their sizes.
+    pub fn overlap(&self, other: &Rect) -> f32 {
+        let ix = (self.max[0].min(other.max[0]) - self.min[0].max(other.min[0])).max(0.0);
+        let iy = (self.max[1].min(other.max[1]) - self.min[1].max(other.min[1])).max(0.0);
+        let smaller = self.area().min(other.area());
+        if smaller > 0.0 {
+            ix * iy / smaller
+        } else {
+            0.0
+        }
+    }
+
     /// Whether `point` (normalised image coordinates) is inside.
     pub fn contains(&self, point: [f32; 2]) -> bool {
         (0..2).all(|i| self.min[i] <= point[i] && point[i] <= self.max[i])

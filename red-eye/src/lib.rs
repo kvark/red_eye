@@ -14,6 +14,7 @@
 //! Models are pushed to `/data/local/tmp/red_eye/` (see `AGENTS.md`); the
 //! app runs without any of them, with less to show.
 
+pub mod effects;
 pub mod hud;
 pub mod outline;
 pub mod target;

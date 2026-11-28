@@ -15,7 +15,7 @@
 pub mod targeting;
 pub mod view;
 
-pub use view::{Annotation, Hud, LABELS, PANELS, Telemetry, Voice, canvas_size};
+pub use view::{Annotation, BOOT_LOG_TIME, Hud, LABELS, PANELS, Telemetry, Voice, canvas_size};
 
 use blade_graphics as gpu;
 use mar_core::hud::canvas::Canvas;

@@ -10,7 +10,7 @@ struct GradeParams {
     hot: vec4<f32>,
     // grain, vignette, scanline depth, scanline period (px)
     effects: vec4<f32>,
-    // time (s), linear-target flag
+    // time (s), linear-target flag, tear (0 for none), unused
     frame: vec4<f32>,
 }
 var<uniform> params: GradeParams;
@@ -85,12 +85,29 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(high, low, c <= vec3<f32>(0.04045));
 }
 
+// A torn picture: bands of rows thrown sideways, changing twenty times a
+// second, with a wave running through them. How far the band at `uv`
+// is thrown, or 0 when it is not: drawn over passthrough, only thrown
+// bands are drawn, so the rest stays the compositor's.
+fn thrown(uv: vec2<f32>) -> f32 {
+    let t = params.frame.x;
+    let tick = u32(t * 20.0);
+    let band = hash(vec3<u32>(u32(uv.y * 24.0), tick, 7u));
+    let wave = sin(uv.y * 37.0 + t * 23.0) * 0.012;
+    return select(0.0, params.frame.z * ((band - 0.5) * 0.25 + wave), band > 0.65);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    if any(in.uv < vec2<f32>(0.0)) || any(in.uv > vec2<f32>(1.0)) {
+    let outside = any(in.uv < vec2<f32>(0.0)) || any(in.uv > vec2<f32>(1.0));
+    let shift = thrown(in.uv);
+    if params.frame.z > 0.0 && (outside || shift == 0.0) {
+        discard;
+    }
+    if outside {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    var luma = textureSampleLevel(luma_texture, luma_sampler, in.uv, 0.0).r;
+    var luma = textureSampleLevel(luma_texture, luma_sampler, in.uv + vec2<f32>(shift, 0.0), 0.0).r;
 
     let pixel = vec2<u32>(in.position.xy);
     let grain = params.effects.x;

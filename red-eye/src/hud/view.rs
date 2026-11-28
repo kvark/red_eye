@@ -71,6 +71,12 @@ const MARKER: f32 = 0.035;
 /// Quieter white, for what is remembered rather than seen.
 const REMEMBERED: [f32; 4] = [0.75, 0.75, 0.75, 0.75];
 
+/// Seconds into a boot that its log starts typing, as the view opens.
+const BOOT_LOG_START: f32 = 0.9;
+
+/// Seconds the boot log stays up.
+pub const BOOT_LOG_TIME: f32 = 4.5;
+
 /// Telemetry the number blocks report alongside their filler.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Telemetry {
@@ -102,6 +108,9 @@ pub struct Hud {
     /// one, and its measured width and height.
     pub sighting: Option<crate::target::Sighting>,
     pub target_size: Option<[f32; 2]>,
+    /// While booting: seconds since the boot began, and whether the
+    /// camera, the headset's depth and the detector are up.
+    pub boot: Option<(f32, [bool; 3])>,
     small: grid::Glyphs,
     large: grid::Glyphs,
 }
@@ -486,6 +495,32 @@ impl Hud {
             }
         }
         text.finish(ui);
+
+        // Booting: a log of what came up, typed out as the view opens.
+        if let Some((elapsed, up)) = self.boot {
+            let mut log = Writer::new(ui, &mut self.small, small);
+            // Top centre, between the corner blocks: clear of whatever is
+            // in view.
+            let origin = at(0.37, 0.05);
+            let status = |up: bool| if up { "ONLINE" } else { "OFFLINE" };
+            let lines = [
+                "MAR VISUAL CORE 0.1".to_owned(),
+                String::new(),
+                format!("OPTICS ......... {}", status(up[0])),
+                format!("DEPTH .......... {}", status(up[1])),
+                format!("TARGETING ...... {}", status(up[2])),
+                String::new(),
+                "READY".to_owned(),
+            ];
+            let mut elapsed = elapsed - BOOT_LOG_START;
+            for (i, l) in lines.iter().enumerate() {
+                let typed = Typewriter::new(l.as_str());
+                let at = origin + vec2(0.0, row * 1.2 * i as f32);
+                log.write(ui, at, typed.visible(elapsed), TEXT);
+                elapsed -= (l.chars().count() as f32 / typed.chars_per_second).max(0.15);
+            }
+            log.finish(ui);
+        }
 
         // Bottom centre: the state word.
         let word = match phase {

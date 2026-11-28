@@ -506,3 +506,61 @@ fn brackets_draw_corners_and_ranges_draw_their_own() {
     );
     assert_eq!(at(&pixels, 480, 600), 255, "the second box is");
 }
+
+/// The curtain hides the view when closed, and as a thin open band lights
+/// a line across the middle and keeps the rest black.
+#[test]
+#[ignore = "requires a working GPU context"]
+fn the_curtain_closes_to_black_and_opens_from_a_line() {
+    use mar_core::render::{Curtain, EffectPass, Overlay, Placement};
+
+    struct Over<'a>(&'a EffectPass, Curtain);
+    impl Overlay for Over<'_> {
+        fn prepare(&mut self, _: &blade_graphics::Context, _: &mut blade_graphics::CommandEncoder) {
+        }
+        fn draw(
+            &self,
+            pass: &mut blade_graphics::RenderCommandEncoder,
+            _: Placement,
+            linear: bool,
+        ) {
+            self.0.draw(pass, &self.1, [200, 200], 0.0, linear);
+        }
+        fn submitted(&mut self, _: &blade_graphics::SyncPoint) {}
+    }
+
+    let context = mar_core::init_context(None).expect("no GPU");
+    // A grey frame: the T1 grade shows it as a mid red, never black.
+    let mut frame = Frame::new(200, 200, Eye::Left);
+    frame.luma_mut().fill(150);
+    let pass = EffectPass::new(&context, blade_graphics::TextureFormat::Rgba8Unorm);
+    let render = |curtain: Curtain| {
+        mar_core::render::render_offscreen(
+            &context,
+            &frame,
+            &Grade::t1(),
+            0.0,
+            &[],
+            &mut [&mut Over(&pass, curtain)],
+        )
+    };
+    let red = |pixels: &[u8], x: usize, y: usize| pixels[(y * 200 + x) * 4];
+    let open = render(Curtain::OPEN);
+    assert!(red(&open, 100, 30) > 40, "the open curtain hides the frame");
+    let closed = render(Curtain::CLOSED);
+    assert!(
+        closed.chunks(4).all(|p| p[..3].iter().all(|&c| c < 3)),
+        "light through a closed curtain"
+    );
+    let line = render(Curtain {
+        open: [1.0, 0.005],
+        glow: 1.0,
+        ..Curtain::CLOSED
+    });
+    assert!(
+        line[(100 * 200 + 100) * 4 + 1] > 200,
+        "no line across the middle"
+    );
+    assert!(red(&line, 100, 30) < 3, "light above the line");
+    pass.destroy(&context);
+}

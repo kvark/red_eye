@@ -256,10 +256,22 @@ because the lines come from interpolated values.
 
 - Data scroll with code-listing text (M2): our own pseudo-assembly
   scrolling through the grid.
-- Boot / diagnostic sequence (M12) with real self-tests: camera, models,
-  GPU timing.
-- Damage (M13): scanlines, jitter and channel split, adapted from Starcom's
-  `bend.rs` (CRT curve, Matrix rain).
+- Boot, damage and shutdown (M12, M13): **first take done**
+  (`red-eye/src/effects.rs`, `render::EffectPass`). A boot opens the view
+  from a dot to a line to the whole view, as a picture tube turns on, with
+  static and flicker. A log types in at the top centre, with the camera,
+  the headset's depth and the detector reported as they come up. Damage
+  tears the picture: the app draws bands of the camera's own picture over
+  passthrough, thrown sideways, and shakes the HUD. Shutdown collapses the
+  view to a line, then a dot, then black, until the next boot. The app
+  boots on start; any effect plays when named in
+  `/data/local/tmp/red_eye/effect` (`boot`, `wobble`, `shutdown`). Next:
+  - voice commands for them ("power down", "reboot");
+  - damage on a real cue, such as a hand punch (hand tracking);
+  - the torn bands are brighter than passthrough, since the app's grade of
+    the camera image does not match the compositor's map of passthrough
+    brightness: match them, or tear only the HUD;
+  - real self-tests in the log: model load times, GPU timing.
 - Compass rose from head yaw (M11).
 - Acquisition inset (M4): a mosaic-resolving crop of the target's head
   region.

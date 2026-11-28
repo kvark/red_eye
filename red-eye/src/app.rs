@@ -17,10 +17,11 @@ use mar_core::perception::slices;
 use mar_core::perception::track::{FocusLock, Track, TrackId};
 use mar_core::perception::worker::Background;
 use mar_core::projection::{self, Pose};
-use mar_core::render::{BoxPass, GradePass, MeshPass, MeshStyle};
+use mar_core::render::{BoxPass, EffectPass, GradePass, MeshPass, MeshStyle};
 use mar_core::voice::Command;
 use mar_shell::{CAPTURE_SIZE, Config, EyeView, Senses, Vision};
 
+use crate::effects::{Effect, Effects, Look};
 use crate::hud::targeting::Phase;
 use crate::hud::{self, Hud, Telemetry};
 use crate::outline::{self, GridLock, Job, Outline, PLACEMENT_RANGE};
@@ -82,6 +83,13 @@ const PRECISE_FIX: f32 = 1.5;
 const TARGET_FILE: &str = "target";
 const TARGET_POLL: Duration = Duration::from_secs(1);
 
+/// An effect to play, by name, whenever the file is written:
+///
+/// ```text
+/// adb shell "echo wobble > /data/local/tmp/red_eye/effect"   # or boot, shutdown
+/// ```
+const EFFECT_FILE: &str = "effect";
+
 /// The target file's contents, when they differ from `last`: the file is
 /// a fallback beside voice, so it only names a target when it changes, and
 /// does not undo what was said since.
@@ -104,6 +112,15 @@ pub struct RedEye {
     box_pass: BoxPass,
     /// The outlined object's surface and grid, in the world.
     mesh: MeshPass,
+    /// Booting, damage and shutting down, and how the view looks for them
+    /// this frame.
+    effects: Effects,
+    look: Look,
+    effect_pass: EffectPass,
+    /// When the effect file was last acted on, and whether the first boot
+    /// has started.
+    effect_stamp: Option<std::time::SystemTime>,
+    booted: bool,
     hud_canvas: Canvas,
     hud: Hud,
     /// Camera depth of the plane overlays are placed on, following the
@@ -172,6 +189,12 @@ impl RedEye {
         }
         let current = self.focus.current()?;
         tracks.iter().find(|t| t.id == current)
+    }
+
+    /// Seconds since the last boot began, while its log is up.
+    fn effects_boot_age(&self, now: f32) -> Option<f32> {
+        let age = now - self.effects.last_boot()?;
+        (age < hud::BOOT_LOG_TIME).then_some(age)
     }
 
     /// The matched target's track, if any.
@@ -389,6 +412,11 @@ impl Vision for RedEye {
             grade_pass: GradePass::new(context, format, CAPTURE_SIZE),
             box_pass: BoxPass::new(context, format),
             mesh: MeshPass::new(context, format),
+            effects: Effects::default(),
+            look: Look::CLEAR,
+            effect_pass: EffectPass::new(context, format),
+            effect_stamp: None,
+            booted: false,
             // The HUD canvas's layers each cover the camera image at its own
             // resolution, laid out at one pixel per point.
             hud_canvas: Canvas::new(context, hud::canvas_size(CAPTURE_SIZE), 1.0, format),
@@ -448,8 +476,15 @@ impl Vision for RedEye {
             self.memory = None;
             self.memory_of = self.hud.targeting.target();
         }
-        // Without the compositor's passthrough, RedEye draws the camera.
-        if !senses.passthrough
+        // The view comes up with the first frame.
+        if !self.booted {
+            self.booted = true;
+            self.effects.start(Effect::Boot, time);
+        }
+        self.look = self.effects.look(time);
+        // Without the compositor's passthrough, RedEye draws the camera; and
+        // while an effect plays, as it may tear the picture.
+        if (!senses.passthrough || self.effects.playing())
             && let Some(frame) = senses.frame
         {
             self.grade_pass.upload(context, encoder, frame);
@@ -487,6 +522,19 @@ impl Vision for RedEye {
             if let Some(target) = read_target(&self.target_path, &mut self.target_file) {
                 self.hud.set_target(target, time);
             }
+            let path = Path::new(DATA_DIR).join(EFFECT_FILE);
+            let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            if stamp.is_some() && stamp != self.effect_stamp {
+                // The file as it was at start names nothing new.
+                if self.effect_stamp.is_some() || self.time > 1.0 {
+                    let name = std::fs::read_to_string(&path).unwrap_or_default();
+                    match Effect::from_name(&name) {
+                        Some(effect) => self.effects.start(effect, time),
+                        None => warn!("{}: no effect {:?}", path.display(), name.trim()),
+                    }
+                }
+                self.effect_stamp = stamp;
+            }
         }
         self.hud.voice.speaking = senses.speaking;
         if let Some(ref heard) = senses.heard {
@@ -509,7 +557,15 @@ impl Vision for RedEye {
         };
         self.hud.target_size = self.memory.and_then(|m| m.size);
         let lost = self.memory.is_some() && self.matched().is_none();
-        self.mesh.set_opacity(if lost { LOST_OPACITY } else { 1.0 });
+        let opacity = if lost { LOST_OPACITY } else { 1.0 };
+        self.mesh.set_opacity(opacity * self.look.hud);
+        // The boot log, with what came up.
+        let up = [
+            senses.camera.is_some(),
+            senses.environment.is_some(),
+            senses.rates.detect_hz > 0.0,
+        ];
+        self.hud.boot = self.effects_boot_age(time).map(|age| (age, up));
 
         // Lay out the HUD once; each eye composites it, and draws the boxes
         // and brackets of the objects it marks.
@@ -532,10 +588,19 @@ impl Vision for RedEye {
     }
 
     fn draw(&mut self, pass: &mut gpu::RenderCommandEncoder, eye: &EyeView) {
-        if !eye.passthrough {
+        let look = self.look;
+        // The camera's picture: always without passthrough, and over it
+        // while torn.
+        if !eye.passthrough || look.tear > 0.0 {
             let grade = self.exposed_grade();
-            self.grade_pass
-                .draw(pass, &grade, eye.placement, self.time, eye.linear_target);
+            self.grade_pass.draw_torn(
+                pass,
+                &grade,
+                eye.placement,
+                self.time,
+                eye.linear_target,
+                look.tear,
+            );
         }
         // The outlined object's mesh where it is in the world, from this
         // eye.
@@ -544,7 +609,12 @@ impl Vision for RedEye {
         // Each marked object's box or brackets and labels on a plane at its
         // depth, from where its frame saw it: on it in both eyes, and still
         // in the world as the head turns until the next detection.
-        for (i, a) in self.hud.annotations.iter().enumerate() {
+        let annotations = if look.hud > 0.0 {
+            &self.hud.annotations[..]
+        } else {
+            &[]
+        };
+        for (i, a) in annotations.iter().enumerate() {
             let placement = match a.fixed {
                 // A remembered spot, laid out from the head now.
                 Some(depth) => {
@@ -565,21 +635,29 @@ impl Vision for RedEye {
                 pass,
                 placement,
                 eye.linear_target,
-                1.0,
+                look.hud,
                 hud::LABELS,
                 a.clip,
             );
         }
         // The panels as of now, holding still with the head rather than
         // jumping with each detection.
-        let panels = eye.place_at(None, PANEL_DISTANCE);
+        let panels = eye.place_at(None, PANEL_DISTANCE).shifted(look.shake);
         self.hud_canvas.composite_region(
             pass,
             panels,
             eye.linear_target,
-            1.0,
+            look.hud,
             hud::PANELS,
             Canvas::WHOLE,
+        );
+        // The effect over everything.
+        self.effect_pass.draw(
+            pass,
+            &look.curtain,
+            eye.extent,
+            self.time,
+            eye.linear_target,
         );
     }
 
@@ -610,6 +688,7 @@ impl Vision for RedEye {
         self.grade_pass.destroy(context);
         self.box_pass.destroy(context);
         self.mesh.destroy(context);
+        self.effect_pass.destroy(context);
         self.hud_canvas.destroy(context);
     }
 }

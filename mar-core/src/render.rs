@@ -40,6 +40,17 @@ impl Placement {
         }
     }
 
+    /// The same placement moved by `offset` in normalised device
+    /// coordinates (2 is the target's width or height), after projection:
+    /// a shake of whatever it places, straight across the view.
+    pub fn shifted(self, offset: [f32; 2]) -> Self {
+        let [x, y, w] = self.rows;
+        let shift = |row: [f32; 4], by: f32| [0, 1, 2, 3].map(|i| row[i] + by * w[i]);
+        Self {
+            rows: [shift(x, offset[0]), shift(y, offset[1]), w],
+        }
+    }
+
     /// Letterbox an image of `image_aspect` (width / height) into a target
     /// of `target_aspect`, preserving its shape.
     pub fn fit(image_aspect: f32, target_aspect: f32) -> Self {
@@ -210,11 +221,30 @@ impl GradePass {
         time: f32,
         linear_target: bool,
     ) {
+        self.draw_torn(pass, grade, placement, time, linear_target, 0.0);
+    }
+
+    /// [`GradePass::draw`] with the picture torn, `tear` strong (0 for
+    /// none), as a failing signal shows: only bands of rows thrown
+    /// sideways, with a wave through them, are drawn, so over passthrough
+    /// the rest of the view stays the compositor's. Only where the image is
+    /// read moves, so the grade itself is the same.
+    pub fn draw_torn(
+        &self,
+        pass: &mut gpu::RenderCommandEncoder,
+        grade: &Grade,
+        placement: Placement,
+        time: f32,
+        linear_target: bool,
+        tear: f32,
+    ) {
+        let mut params = grade.uniforms(time, linear_target);
+        params.frame[2] = tear;
         let mut pc = pass.with(&self.pipeline);
         pc.bind(
             0,
             &GradeData {
-                params: grade.uniforms(time, linear_target),
+                params,
                 placement,
                 luma_texture: self.view,
                 luma_sampler: self.sampler,
@@ -769,6 +799,128 @@ impl MeshPass {
     }
 }
 
+/// A whole-view effect, as a picture tube shows turning on and off
+/// (`shaders/effect.wgsl`): black outside an open band, a glow along its
+/// edge, dimming and static. [`Curtain::OPEN`] changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Curtain {
+    /// Half the open band's width and height, in shares of the view.
+    pub open: [f32; 2],
+    /// Glow along the band's edge, and its colour (display-referred).
+    pub glow: f32,
+    pub glow_color: [f32; 3],
+    /// How much what shows through the band is darkened, 0..1.
+    pub dim: f32,
+    /// Static over the band, 0..1.
+    pub noise: f32,
+}
+
+impl Curtain {
+    pub const OPEN: Self = Self {
+        open: [1.0, 1.0],
+        glow: 0.0,
+        glow_color: [1.0, 1.0, 1.0],
+        dim: 0.0,
+        noise: 0.0,
+    };
+
+    /// All black: the view off.
+    pub const CLOSED: Self = Self {
+        open: [0.0, 0.0],
+        ..Self::OPEN
+    };
+
+    /// Whether drawing it would change anything.
+    pub fn is_open(&self) -> bool {
+        self.open[0] >= 1.0
+            && self.open[1] >= 1.0
+            && self.glow <= 0.0
+            && self.dim <= 0.0
+            && self.noise <= 0.0
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct EffectParams {
+    curtain: [f32; 4],
+    glow: [f32; 4],
+    frame: [f32; 4],
+}
+
+#[derive(blade_macros::ShaderData)]
+struct EffectData {
+    params: EffectParams,
+}
+
+/// Draws a [`Curtain`] over a whole target.
+pub struct EffectPass {
+    pipeline: gpu::RenderPipeline,
+}
+
+impl EffectPass {
+    pub fn new(context: &gpu::Context, color_format: gpu::TextureFormat) -> Self {
+        let shader = context.create_shader(gpu::ShaderDesc {
+            source: include_str!("shaders/effect.wgsl"),
+            naga_module: None,
+        });
+        let layout = <EffectData as gpu::ShaderData>::layout();
+        let pipeline = context.create_render_pipeline(gpu::RenderPipelineDesc {
+            name: "effect",
+            data_layouts: &[&layout],
+            vertex: shader.at("vs_main"),
+            vertex_fetches: &[],
+            primitive: gpu::PrimitiveState::default(),
+            depth_stencil: None,
+            fragment: Some(shader.at("fs_main")),
+            color_targets: &[gpu::ColorTargetState {
+                format: color_format,
+                blend: Some(gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: gpu::ColorWrites::ALL,
+            }],
+            multisample_state: gpu::MultisampleState::default(),
+        });
+        Self { pipeline }
+    }
+
+    /// Draw `curtain` over a target of `target_size` pixels at `time`
+    /// seconds; nothing when it is open.
+    pub fn draw(
+        &self,
+        pass: &mut gpu::RenderCommandEncoder,
+        curtain: &Curtain,
+        target_size: [u32; 2],
+        time: f32,
+        linear_target: bool,
+    ) {
+        if curtain.is_open() {
+            return;
+        }
+        let c = curtain;
+        let mut pc = pass.with(&self.pipeline);
+        pc.bind(
+            0,
+            &EffectData {
+                params: EffectParams {
+                    curtain: [c.open[0], c.open[1], c.glow, c.dim],
+                    glow: [c.glow_color[0], c.glow_color[1], c.glow_color[2], c.noise],
+                    frame: [
+                        target_size[0] as f32,
+                        target_size[1] as f32,
+                        time,
+                        if linear_target { 1.0 } else { 0.0 },
+                    ],
+                },
+            },
+        );
+        pc.draw(0, 3, 0, 1);
+    }
+
+    pub fn destroy(mut self, context: &gpu::Context) {
+        context.destroy_render_pipeline(&mut self.pipeline);
+    }
+}
+
 /// One box outline: `rect` is `[min x, min y, max x, max y]` in normalised
 /// image coordinates (y down), as perception reports them.
 #[repr(C)]
@@ -1085,4 +1237,38 @@ impl Overlay for WireframeOverlay<'_> {
     }
 
     fn submitted(&mut self, _sync_point: &gpu::SyncPoint) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Apply a placement to a point of the quad's local space, divided
+    /// through.
+    fn apply(p: &Placement, local: [f32; 2]) -> [f32; 2] {
+        let v = [local[0], local[1], 1.0];
+        let row = |r: [f32; 4]| r[0] * v[0] + r[1] * v[1] + r[2] * v[2];
+        let w = row(p.rows[2]);
+        [row(p.rows[0]) / w, row(p.rows[1]) / w]
+    }
+
+    #[test]
+    fn a_shifted_placement_moves_everything_alike_after_projection() {
+        // A projective placement: w varies over the quad.
+        let p = Placement {
+            rows: [
+                [0.8, 0.1, 0.0, 0.0],
+                [0.0, 0.9, 0.1, 0.0],
+                [0.1, 0.0, 1.0, 0.0],
+            ],
+        };
+        let shifted = p.shifted([0.2, -0.1]);
+        for local in [[-1.0, -1.0], [1.0, 0.5], [0.3, 0.9]] {
+            let (a, b) = (apply(&p, local), apply(&shifted, local));
+            assert!(
+                (b[0] - a[0] - 0.2).abs() < 1e-5 && (b[1] - a[1] + 0.1).abs() < 1e-5,
+                "{a:?} {b:?}"
+            );
+        }
+    }
 }

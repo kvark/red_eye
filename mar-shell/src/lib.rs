@@ -41,7 +41,7 @@ use mar_core::perception::Detector;
 use mar_core::perception::dense::DepthMap;
 use mar_core::perception::depth::DepthAnything;
 use mar_core::perception::dfine::Dfine;
-use mar_core::perception::environment::{DepthView, EnvironmentDepth, Resample};
+use mar_core::perception::environment::{self, DepthView, EnvironmentDepth, Resample};
 use mar_core::perception::track::{Track, TrackerConfig};
 use mar_core::perception::worker::{Background, Worker};
 use mar_core::perception::yolox::{Config as YoloxConfig, Yolox};
@@ -1091,6 +1091,22 @@ impl<V: Vision> Shell<V> {
             let direction = projection::rotate(head.orientation, [0.0, 0.0, -1.0]);
             depth.along(0, head.position, direction)
         });
+        // How the depth image is laid out, judged by the camera's depth: the
+        // reading that agrees with it (rank correlation) is the right one.
+        if let (Some((depth, head)), Some(camera), Some(relative)) =
+            (&self.environment_depth, &self.camera_model, &self.depth_map)
+        {
+            let agree = |d: &EnvironmentDepth| {
+                environment::agreement(d, camera, head, relative).unwrap_or(f32::NAN)
+            };
+            info!(
+                "depth layout agreement: as is {:.2}, mirrored {:.2}, flipped {:.2}, both {:.2}",
+                agree(depth),
+                agree(&depth.mirrored()),
+                agree(&depth.flipped()),
+                agree(&depth.mirrored().flipped()),
+            );
+        }
         let r = self.rates;
         info!(
             "render {:.1} Hz | detect {:.1} Hz, latency {:.1} ms | depth {:.1} Hz | \

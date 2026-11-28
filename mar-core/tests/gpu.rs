@@ -200,8 +200,9 @@ fn wireframe_draws_contours_inside_the_mask() {
 }
 
 /// The environment depth resample reads both layers of a depth texture
-/// onto its grid by nearest texel. The Quest's is 16-bit; the shader reads
-/// any depth format alike, and 32-bit float is the one every Blade has.
+/// onto its grid by nearest texel, turning the runtime's bottom-up rows
+/// top-down. The Quest's is 16-bit; the shader reads any depth format
+/// alike, and 32-bit float is the one every Blade has.
 #[test]
 #[ignore = "requires a working GPU context"]
 fn environment_depth_resamples_both_layers() {
@@ -301,7 +302,8 @@ fn environment_depth_resamples_both_layers() {
             for gx in 0..gw {
                 let x = ((gx as f32 + 0.5) * width as f32 / gw as f32) as u32;
                 let y = ((gy as f32 + 0.5) * height as f32 / gh as f32) as u32;
-                let expected = value(x, y, layer);
+                // Stored bottom row first, as the runtime does.
+                let expected = value(x, height - 1 - y, layer);
                 let got = depth.raw[((layer * gh + gy) * gw + gx) as usize];
                 worst = worst.max((got - expected).abs());
             }

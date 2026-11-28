@@ -177,6 +177,21 @@ impl EnvironmentDepth {
             ..self.clone()
         }
     }
+
+    /// The same depth with each row's pixels in the opposite order: the
+    /// left-right reading of the image, for [`agreement`] to judge.
+    pub fn mirrored(&self) -> Self {
+        let w = self.size[0] as usize;
+        let raw = self
+            .raw
+            .chunks(w)
+            .flat_map(|row| row.iter().rev().copied())
+            .collect();
+        Self {
+            raw,
+            ..self.clone()
+        }
+    }
 }
 
 /// How well the headset's depth and the camera's relative depth agree,

@@ -180,7 +180,8 @@ bump (Meganeura #399) to land.
   are placed on follows the outlined object, which removes the
   camera-to-eye parallax for it.
   Next:
-  - encoding and row order: confirmed by wearing it;
+  - encoding: confirmed; row order: bottom row first, found by checking
+    against the camera's depth after off-centre objects ranged wrong;
   - use the head pose at capture time (`Context::xr_time_ago`) rather than
     at display time, since the head moves in the ~75 ms between;
   - scale Depth Anything's contours to metres with it.

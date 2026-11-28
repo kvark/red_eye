@@ -289,21 +289,25 @@ because the lines come from interpolated values.
 
 ## 9. Stereo HUD: object overlays at the object's depth
 
-**Status: the wireframe is done; boxes, labels and brackets are not.**
-The outlined object's surface is a mesh in the world (`slices::mesh`,
-`render::MeshPass`): every other depth pixel over its silhouette at its
-depth in metres, drawn for each eye from that eye's pose. It sits at the
-object's depth in both eyes and holds still in the world between depth
-frames. Its grid is lines of equal height above a world anchor and of
-equal distance along a level axis, worked out per fragment. A new cut
-fades in over the last in 0.3 s. Builds on depth (item 5), world-space
-targets (item 8) and compositor passthrough (item 1).
+**Status: done.** The outlined object's surface is a mesh in the world
+(`slices::mesh`, `render::MeshPass`): every other depth pixel over its
+silhouette at its depth in metres, drawn for each eye from that eye's pose.
+It sits at the object's depth in both eyes and holds still in the world
+between depth frames. Its grid is lines of equal height above a world
+anchor and of equal distance along a level axis, worked out per fragment. A
+new cut fades in over the last in 0.3 s.
 
-Today one HUD canvas is composited identically into both eyes, so every
-mark sits at the same apparent depth, wherever the object it describes is.
-Anything about an object can instead be drawn per eye at that object's
-depth, so it fuses onto the object in true stereo: the box and its label,
-the brackets and MATCH, the wireframe.
+Boxes, brackets and labels go on a plane at each object's own depth along
+the camera's axis (from the headset's depth over its box, or over its
+silhouette for the outlined one), placed from where its frame was taken.
+The HUD canvas has a layer for them below the panels' layer, and each
+object's labels are composited from it with that object's placement and a
+clip of their own. Text keeps its size in view, since it is laid out in
+camera pixels with each detection. The panels hold at 1.5 m. On the Quest,
+brackets around a bear at 0.8 m show about 49 px of disparity against the
+panels' 29 px.
+
+The plan, as it was:
 
 - Split the HUD in two. Readouts (corner blocks, status stack, state word)
   stay on the body-locked canvas 1.5–2 m away (concept.md, Comfort).

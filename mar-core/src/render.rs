@@ -766,13 +766,24 @@ impl MeshPass {
 pub struct BoxInstance {
     pub rect: [f32; 4],
     pub color: [f32; 4],
+    /// Bracket arm length as a share of the box's shorter side; 0 draws the
+    /// whole box. The rest is padding to a `vec4`.
+    pub style: [f32; 4],
 }
 
 impl BoxInstance {
+    /// A whole box around `rect`.
     pub fn new(rect: &crate::perception::Rect, color: [f32; 4]) -> Self {
+        Self::brackets(rect, color, 0.0)
+    }
+
+    /// Corner brackets around `rect`, each arm `arm` of its shorter side
+    /// long (and at least a few pixels); 0 draws the whole box.
+    pub fn brackets(rect: &crate::perception::Rect, color: [f32; 4], arm: f32) -> Self {
         Self {
             rect: [rect.min[0], rect.min[1], rect.max[0], rect.max[1]],
             color,
+            style: [arm, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -859,7 +870,21 @@ impl BoxPass {
         target_size: [u32; 2],
         thickness: f32,
     ) {
-        if self.count == 0 {
+        self.draw_range(pass, 0..self.count, placement, target_size, thickness);
+    }
+
+    /// Draw the boxes in `range` of those set, with a placement of their
+    /// own: things at different depths, each placed at its own.
+    pub fn draw_range(
+        &self,
+        pass: &mut gpu::RenderCommandEncoder,
+        range: std::ops::Range<u32>,
+        placement: Placement,
+        target_size: [u32; 2],
+        thickness: f32,
+    ) {
+        let range = range.start.min(self.count)..range.end.min(self.count);
+        if range.is_empty() {
             return;
         }
         let mut pc = pass.with(&self.pipeline);
@@ -868,12 +893,18 @@ impl BoxPass {
             &BoxData {
                 params: BoxParams {
                     placement: placement.rows,
-                    viewport: [target_size[0] as f32, target_size[1] as f32, thickness, 0.0],
+                    viewport: [
+                        target_size[0] as f32,
+                        target_size[1] as f32,
+                        thickness,
+                        range.start as f32,
+                    ],
                 },
                 boxes: self.buffer.into(),
             },
         );
-        pc.draw(0, 6, 0, self.count * 4);
+        // Four edges a box, two segments of six vertices an edge.
+        pc.draw(0, 12, 0, range.len() as u32 * 4);
     }
 
     pub fn destroy(mut self, context: &gpu::Context) {

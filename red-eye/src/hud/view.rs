@@ -8,11 +8,16 @@
 //!   the target is found, "SCANNING" while it is not.
 //! - Corner brackets around the matched object, with its class name.
 //! - With no target named, each confirmed track's class and confidence
-//!   above its outline, which the renderer draws.
+//!   above its outline.
 //!
-//! The canvas covers exactly the camera image, so normalised track
-//! rectangles map straight onto it. Positions and sizes are fractions of the
-//! canvas, so the layout holds at any resolution.
+//! The canvas holds two layers, each covering exactly the camera image, so
+//! normalised track rectangles map straight onto them: the panels on top
+//! ([`PANELS`]), which hold still with the head, and below them the labels
+//! ([`LABELS`]), which go with their objects. Each object's labels, with its
+//! box or brackets, are an [`Annotation`] the app places at the object's
+//! own depth, from where its frame was taken: they sit on it in both eyes,
+//! and stay on it in the world as the head turns. Positions and sizes are
+//! fractions of a layer, so the layout holds at any resolution.
 
 use egui::{Color32, Pos2, Rect, Vec2, pos2, vec2};
 
@@ -20,6 +25,32 @@ use super::targeting::{Phase, Targeting};
 use mar_core::hud::grid;
 use mar_core::hud::text::Typewriter;
 use mar_core::perception::track::{Track, TrackId};
+use mar_core::render::BoxInstance;
+
+/// The canvas's layers, as regions of its texture (`[min u, min v, max u,
+/// max v]`) for `Canvas::composite_region`: the panels above, the labels
+/// below.
+pub const PANELS: [f32; 4] = [0.0, 0.0, 1.0, 0.5];
+pub const LABELS: [f32; 4] = [0.0, 0.5, 1.0, 1.0];
+
+/// The canvas for a camera image of `size` pixels: one layer above the
+/// other.
+pub fn canvas_size(size: [u32; 2]) -> [u32; 2] {
+    [size[0], size[1] * 2]
+}
+
+/// What the HUD marks on one object, to be drawn at its depth.
+#[derive(Clone, Copy, Debug)]
+pub struct Annotation {
+    pub track: TrackId,
+    /// Its box or brackets, in normalised image coordinates.
+    pub outline: BoxInstance,
+    /// The part of the image its labels take in the [`LABELS`] layer.
+    pub clip: [f32; 4],
+}
+
+/// Bracket arms, as a share of the bracketed box's shorter side.
+const BRACKET_ARM: f32 = 0.25;
 
 /// Telemetry the number blocks report alongside their filler.
 #[derive(Clone, Copy, Debug, Default)]
@@ -46,6 +77,8 @@ pub struct Hud {
     /// measured them last; tracks without one show no range.
     pub ranges: std::collections::HashMap<TrackId, f32>,
     pub voice: Voice,
+    /// Each marked object's outline and labels, as of the last layout.
+    pub annotations: Vec<Annotation>,
     small: grid::Glyphs,
     large: grid::Glyphs,
 }
@@ -152,12 +185,34 @@ impl Hud {
         self.targeting.set_target(target, now);
     }
 
-    /// Follow the latest tracks, then lay out the whole HUD into `ui`.
+    /// Follow the latest tracks, then lay out the whole HUD into `ui`, a
+    /// canvas of [`canvas_size`]: the panels, and each marked object's
+    /// labels, which [`Hud::annotations`] lists.
     pub fn draw(&mut self, ui: &mut egui::Ui, now: f32, tracks: &[Track], telemetry: &Telemetry) {
         let phase = self.targeting.update(tracks, now);
-        let canvas = ui.max_rect();
-        let (w, h) = (canvas.width(), canvas.height());
+        let whole = ui.max_rect();
+        let (w, h) = (whole.width(), whole.height() * 0.5);
+        let canvas = Rect::from_min_size(whole.min, vec2(w, h));
+        let labels = canvas.translate(vec2(0.0, h));
         let at = |x: f32, y: f32| canvas.min + vec2(x * w, y * h);
+        // A spot on an object in the labels layer, `above` it and kept
+        // inside the layer: a label over an object at the image's top edge
+        // would otherwise spill into the panels.
+        let label_at = |x: f32, y: f32, above: f32| {
+            let p = labels.min + vec2(x * w, y * h);
+            pos2(p.x, (p.y - above).max(labels.min.y))
+        };
+        // The part of the image some labels take, padded for their shadow.
+        let clip = |area: Rect| {
+            let area = area.expand(h * 0.01);
+            [
+                ((area.min.x - labels.min.x) / w).clamp(0.0, 1.0),
+                ((area.min.y - labels.min.y) / h).clamp(0.0, 1.0),
+                ((area.max.x - labels.min.x) / w).clamp(0.0, 1.0),
+                ((area.max.y - labels.min.y) / h).clamp(0.0, 1.0),
+            ]
+        };
+        self.annotations.clear();
         let small = h * 0.024;
         let tick = (now * 8.0) as u32;
 
@@ -275,41 +330,42 @@ impl Hud {
             _ => {}
         }
 
-        // Scanning everything: name each confirmed track over its outline.
+        // Scanning everything: box each confirmed track and name it over
+        // its box.
         if target.is_none() {
             for t in &listed {
-                let corner = at(t.rect.min[0], t.rect.min[1]);
                 let mut label = format!("{} {:.2}", t.label.name().to_uppercase(), t.score);
                 if let Some(range) = self.ranges.get(&t.id) {
                     label += &format!(" {range:.1}M");
                 }
-                text.write(ui, corner - vec2(0.0, row * 1.1), &label, TEXT);
+                let origin = label_at(t.rect.min[0], t.rect.min[1], row * 1.1);
+                let end = text.write(ui, origin, &label, TEXT);
+                let color = super::outline_color(t.label.category());
+                self.annotations.push(Annotation {
+                    track: t.id,
+                    outline: BoxInstance::new(&t.rect, color),
+                    clip: clip(Rect::from_min_max(origin, end + vec2(0.0, row))),
+                });
             }
         }
 
-        // Brackets and a name around the matched object.
+        // Brackets and a name around the matched object, and its range.
         if let Some(t) = matched {
-            let r = Rect::from_min_max(
-                at(t.rect.min[0], t.rect.min[1]),
-                at(t.rect.max[0], t.rect.max[1]),
-            );
-            let arm = (r.width().min(r.height()) * 0.25).max(6.0);
-            let width = (h * 0.003).max(1.5);
-            for (corner, dx, dy) in [
-                (r.left_top(), 1.0, 1.0),
-                (r.right_top(), -1.0, 1.0),
-                (r.left_bottom(), 1.0, -1.0),
-                (r.right_bottom(), -1.0, -1.0),
-            ] {
-                text.line(corner, corner + vec2(dx * arm, 0.0), width, TEXT);
-                text.line(corner, corner + vec2(0.0, dy * arm), width, TEXT);
-            }
             let label = t.label.name().to_uppercase();
-            text.write(ui, r.left_top() - vec2(0.0, row * 1.2), &label, TEXT);
+            let origin = label_at(t.rect.min[0], t.rect.min[1], row * 1.2);
+            let end = text.write(ui, origin, &label, TEXT);
+            let mut area = Rect::from_min_max(origin, end + vec2(0.0, row));
             if let Some(range) = self.ranges.get(&t.id) {
                 let range = format!("RANGE {range:04.1} M");
-                text.write(ui, r.left_bottom() + vec2(0.0, row * 0.3), &range, TEXT);
+                let origin = label_at(t.rect.min[0], t.rect.max[1], -row * 0.3);
+                let end = text.write(ui, origin, &range, TEXT);
+                area = area.union(Rect::from_min_max(origin, end + vec2(0.0, row)));
             }
+            self.annotations.push(Annotation {
+                track: t.id,
+                outline: BoxInstance::brackets(&t.rect, [1.0; 4], BRACKET_ARM),
+                clip: clip(area),
+            });
         }
         text.finish(ui);
 

@@ -435,3 +435,74 @@ fn mesh_draws_a_world_grid_inside_its_outline() {
     assert!(row >= 6, "too few vertical slices: {row}");
     assert!(column >= 6, "too few horizontal slices: {column}");
 }
+
+/// Brackets draw a box's corners and leave the middles of its edges; a
+/// range of the boxes draws only those, with its own placement.
+#[test]
+#[ignore = "requires a working GPU context"]
+fn brackets_draw_corners_and_ranges_draw_their_own() {
+    use mar_core::perception::Rect;
+    use mar_core::render::{BoxInstance, BoxPass, Overlay, Placement};
+
+    let context = mar_core::init_context(None).expect("no GPU");
+    let frame = Frame::new(800, 800, Eye::Left);
+    let white = [1.0; 4];
+    // Arms a quarter of the 400 px side: 100 px.
+    let brackets = [BoxInstance::brackets(
+        &Rect::new(0.25, 0.25, 0.75, 0.75),
+        white,
+        0.25,
+    )];
+    let pixels = mar_core::render::render_graded(&context, &frame, &Grade::t1(), 0.0, &brackets);
+    let at = |pixels: &[u8], x: usize, y: usize| pixels[(y * 800 + x) * 4];
+    assert_eq!(at(&pixels, 250, 200), 255, "top edge by its left corner");
+    assert_eq!(at(&pixels, 200, 250), 255, "left edge by its top corner");
+    assert_eq!(
+        at(&pixels, 600, 550),
+        255,
+        "right edge by its bottom corner"
+    );
+    assert!(
+        at(&pixels, 400, 200) < 10,
+        "the top edge's middle is left out"
+    );
+    assert!(
+        at(&pixels, 200, 400) < 10,
+        "the left edge's middle is left out"
+    );
+
+    struct Second<'a>(&'a mut BoxPass);
+    impl Overlay for Second<'_> {
+        fn prepare(
+            &mut self,
+            context: &blade_graphics::Context,
+            _: &mut blade_graphics::CommandEncoder,
+        ) {
+            let boxes = [
+                BoxInstance::new(&Rect::new(0.1, 0.1, 0.3, 0.3), [1.0; 4]),
+                BoxInstance::new(&Rect::new(0.6, 0.6, 0.9, 0.9), [1.0; 4]),
+            ];
+            self.0.set_boxes(context, &boxes);
+        }
+        fn draw(&self, pass: &mut blade_graphics::RenderCommandEncoder, _: Placement, _: bool) {
+            self.0
+                .draw_range(pass, 1..2, Placement::FULLSCREEN, [800, 800], 2.0);
+        }
+        fn submitted(&mut self, _: &blade_graphics::SyncPoint) {}
+    }
+    let mut pass = BoxPass::new(&context, blade_graphics::TextureFormat::Rgba8Unorm);
+    let pixels = mar_core::render::render_offscreen(
+        &context,
+        &frame,
+        &Grade::t1(),
+        0.0,
+        &[],
+        &mut [&mut Second(&mut pass)],
+    );
+    pass.destroy(&context);
+    assert!(
+        at(&pixels, 80, 160) < 10,
+        "the first box is not in the range"
+    );
+    assert_eq!(at(&pixels, 480, 600), 255, "the second box is");
+}

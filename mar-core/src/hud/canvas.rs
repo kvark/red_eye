@@ -28,6 +28,8 @@ const FORMAT: gpu::TextureFormat = gpu::TextureFormat::Rgba8UnormSrgb;
 struct CompositeParams {
     placement: [[f32; 4]; 3],
     flags: [f32; 4],
+    source: [f32; 4],
+    clip: [f32; 4],
 }
 
 #[derive(blade_macros::ShaderData)]
@@ -225,6 +227,34 @@ impl Canvas {
         linear_target: bool,
         opacity: f32,
     ) {
+        self.composite_region(
+            pass,
+            placement,
+            linear_target,
+            opacity,
+            Self::WHOLE,
+            Self::WHOLE,
+        );
+    }
+
+    /// The whole of the texture, or of the image.
+    pub const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+    /// Draw part of the canvas: `source` is the region of the texture
+    /// (`[min u, min v, max u, max v]`) that stands for the camera image,
+    /// and `clip` the part of the image to draw, in normalised image
+    /// coordinates. A canvas holding layers side by side draws each from
+    /// its own region; a layer's parts at different depths, each with its
+    /// own placement and clip.
+    pub fn composite_region(
+        &self,
+        pass: &mut gpu::RenderCommandEncoder,
+        placement: Placement,
+        linear_target: bool,
+        opacity: f32,
+        source: [f32; 4],
+        clip: [f32; 4],
+    ) {
         let mut pc = pass.with(&self.composite);
         pc.bind(
             0,
@@ -232,12 +262,14 @@ impl Canvas {
                 params: CompositeParams {
                     placement: placement.rows,
                     flags: [if linear_target { 1.0 } else { 0.0 }, opacity, 0.0, 0.0],
+                    source,
+                    clip,
                 },
                 hud_texture: self.view,
                 hud_sampler: self.sampler,
             },
         );
-        pc.draw(0, 3, 0, 1);
+        pc.draw(0, 6, 0, 1);
     }
 
     /// Call after submitting the frame that rendered and composited this

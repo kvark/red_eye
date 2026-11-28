@@ -400,17 +400,23 @@ terminal-like readouts and the Quest's per-dispatch cost. Moving the grid
 into `blade-egui`, so Starcom and RedEye share it, is a later Blade change.
 
 - **One layout per frame.** `hud::canvas::Canvas` runs egui into an
-  offscreen sRGB texture with premultiplied alpha. Each eye then composites
-  it with the camera image's placement, so normalised track rectangles map
-  straight onto it. Nothing is laid out twice for stereo, and the texture can
-  become a compositor quad layer once Blade supports layers.
+  offscreen sRGB texture with premultiplied alpha. RedEye's canvas holds two
+  layers, each the size of the camera image, so normalised track rectangles
+  map straight onto them: the panels, which each eye composites head-locked
+  at 1.5 m, and the objects' labels. Each object's labels, with its box or
+  brackets (`render::BoxPass`), are composited on a plane at that object's
+  depth, placed from the head's pose when its frame was taken
+  (`EyeView::place_at`, `Canvas::composite_region` with a clip per object).
+  They sit on the object in both eyes, and stay on it in the world as the
+  head turns until the next detection. Nothing is laid out twice for
+  stereo.
 - **Layout** (`hud::view`, T2's grammar): an ANALYSIS block and a TRACKING
   block in the top corners, with churning filler around real telemetry and
   track identities; a status stack mid-right (scan mode, target, status,
   probability), typed out whenever targeting changes; the state word
   bottom-centre ("SCANNING", then "MATCH ■"); and corner brackets with the
   class name around the matched object. Positions and sizes are fractions
-  of the canvas. A dark offset copy under every glyph keeps text legible
+  of a layer. A dark offset copy under every glyph keeps text legible
   over bright passthrough.
 - **Targeting** (`hud::targeting`): a named COCO class. The largest
   confirmed track of that class matches, and the match sticks to its track

@@ -309,10 +309,17 @@ impl EyeView {
     /// not where the head has carried the camera since. `None` places it
     /// as of now.
     pub fn place(&self, captured: Option<&Pose>) -> Placement {
+        self.place_at(captured, self.distance)
+    }
+
+    /// [`EyeView::place`] on a plane of its own, `distance` metres along
+    /// the camera's axis: something at that depth, such as an object's
+    /// labels, lands on it in both eyes.
+    pub fn place_at(&self, captured: Option<&Pose>, distance: f32) -> Placement {
         let head = captured.unwrap_or(&self.head);
         match self.camera {
             Some(ref camera) => {
-                projection::placement(camera, &self.eye.relative_to(head), self.fov, self.distance)
+                projection::placement(camera, &self.eye.relative_to(head), self.fov, distance)
             }
             None => eye_placement(self.fov),
         }

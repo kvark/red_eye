@@ -17,12 +17,12 @@ use mar_core::perception::slices;
 use mar_core::perception::track::{FocusLock, Track, TrackId};
 use mar_core::perception::worker::Background;
 use mar_core::projection::{self, Pose};
-use mar_core::render::{BoxInstance, BoxPass, GradePass, MeshPass, MeshStyle};
+use mar_core::render::{BoxPass, GradePass, MeshPass, MeshStyle};
 use mar_core::voice::Command;
 use mar_shell::{CAPTURE_SIZE, Config, EyeView, Senses, Vision};
 
 use crate::hud::targeting::Phase;
-use crate::hud::{Hud, Telemetry};
+use crate::hud::{self, Hud, Telemetry};
 use crate::outline::{self, GridLock, Job, Outline, PLACEMENT_RANGE};
 
 const DATA_DIR: &str = "/data/local/tmp/red_eye";
@@ -32,6 +32,11 @@ const DATA_DIR: &str = "/data/local/tmp/red_eye";
 /// camera's axis. Things nearer or farther are off by the parallax between
 /// camera and eye, a degree or two for the right eye at arm's length.
 const PLACEMENT_DISTANCE: f32 = 1.5;
+
+/// Where the HUD's panels sit, in metres: fixed, so the eyes need not
+/// refocus on them as the objects come and go, at about the distance the
+/// headset's lenses focus at.
+const PANEL_DISTANCE: f32 = 1.5;
 
 /// Share of a new measurement in each smoothed distance: the depth is
 /// noisy at object edges, and a plane that jumps shakes every overlay.
@@ -95,6 +100,9 @@ pub struct RedEye {
     /// Camera depth of the plane overlays are placed on, following the
     /// outlined object.
     placement_distance: f32,
+    /// Each ranged track's depth along the camera's axis, smoothed: its box
+    /// and labels are drawn on a plane that deep.
+    depths: HashMap<TrackId, f32>,
     target_path: PathBuf,
     /// What the target file last said.
     target_file: Option<String>,
@@ -122,9 +130,9 @@ pub struct RedEye {
     /// The track being outlined, and its grid.
     wire_track: Option<TrackId>,
     grid: Option<GridLock>,
-    /// The outlined object's range over its silhouette, which the HUD
-    /// shows for it rather than its box's.
-    outlined_range: Option<(TrackId, f32)>,
+    /// The outlined object's range and depth over its silhouette, which
+    /// the HUD shows and places it at rather than its box's.
+    outlined_range: Option<(TrackId, f32, f32)>,
     /// When the scene was last dumped: the dump flag's modification time.
     dumped_scene: Option<std::time::SystemTime>,
     /// Cutting the outline, off the display thread: whether a cut is due
@@ -182,30 +190,35 @@ impl RedEye {
             return;
         };
         let mut ranges = HashMap::new();
+        let mut depths = HashMap::new();
         let outlined = self.outlined(senses).map(|t| t.id);
+        let smooth = |old: Option<&f32>, new: f32| match old {
+            Some(&old) => old + RANGE_SMOOTHING * (new - old),
+            None => new,
+        };
         for t in senses
             .tracks
             .iter()
             .filter(|t| t.is_confirmed(CONFIRM_HITS))
         {
-            let Some((_, point)) = environment::object_depth(depth, camera, head, t.rect) else {
+            let Some((s, point)) = environment::object_depth(depth, camera, head, t.rect) else {
                 continue;
             };
             let offset = [0, 1, 2].map(|i| point[i] - head.position[i]);
             let range = offset.iter().map(|v| v * v).sum::<f32>().sqrt();
-            let smoothed = match self.hud.ranges.get(&t.id) {
-                Some(&old) => old + RANGE_SMOOTHING * (range - old),
-                None => range,
-            };
-            ranges.insert(t.id, smoothed);
+            ranges.insert(t.id, smooth(self.hud.ranges.get(&t.id), range));
+            let s = s.clamp(*PLACEMENT_RANGE.start(), *PLACEMENT_RANGE.end());
+            depths.insert(t.id, smooth(self.depths.get(&t.id), s));
         }
-        // The outlined object's own range, over its silhouette.
-        if let Some((id, range)) = self.outlined_range
+        // The outlined object's own range and depth, over its silhouette.
+        if let Some((id, range, s)) = self.outlined_range
             && Some(id) == outlined
         {
             ranges.insert(id, range);
+            depths.insert(id, s);
         }
         self.hud.ranges = ranges;
+        self.depths = depths;
     }
 
     /// Hand the outlined object's cut to the worker, when one is due and
@@ -285,11 +298,14 @@ impl RedEye {
             self.placement_distance += RANGE_SMOOTHING * (target - self.placement_distance);
             let offset = [0, 1, 2].map(|i| point[i] - outline.head.position[i]);
             let range = offset.iter().map(|v| v * v).sum::<f32>().sqrt();
-            let smoothed = match self.outlined_range {
-                Some((id, old)) if id == outline.track => old + RANGE_SMOOTHING * (range - old),
-                _ => range,
-            };
-            self.outlined_range = Some((outline.track, smoothed));
+            self.outlined_range = Some(match self.outlined_range {
+                Some((id, old_range, old_depth)) if id == outline.track => (
+                    id,
+                    old_range + RANGE_SMOOTHING * (range - old_range),
+                    old_depth + RANGE_SMOOTHING * (target - old_depth),
+                ),
+                _ => (outline.track, range, target),
+            });
         }
         if let Some(refit) = outline.refit {
             self.fit = Some(match self.fit {
@@ -325,11 +341,12 @@ impl Vision for RedEye {
             grade_pass: GradePass::new(context, format, CAPTURE_SIZE),
             box_pass: BoxPass::new(context, format),
             mesh: MeshPass::new(context, format),
-            // The HUD canvas covers the camera image at its own resolution,
-            // laid out at one pixel per point.
-            hud_canvas: Canvas::new(context, CAPTURE_SIZE, 1.0, format),
+            // The HUD canvas's layers each cover the camera image at its own
+            // resolution, laid out at one pixel per point.
+            hud_canvas: Canvas::new(context, hud::canvas_size(CAPTURE_SIZE), 1.0, format),
             hud: Hud::default(),
             placement_distance: PLACEMENT_DISTANCE,
+            depths: HashMap::new(),
             target_path: Path::new(DATA_DIR).join(TARGET_FILE),
             target_file: None,
             last_target_poll: Instant::now() - TARGET_POLL,
@@ -391,21 +408,6 @@ impl Vision for RedEye {
                 .and_then(|camera| camera.focus(self.placement_distance))
                 .unwrap_or([0.5, 0.5]);
             self.focus.update(senses.tracks, focus, CONFIRM_HITS);
-            // Debug boxes only while scanning everything; a named target
-            // gets the HUD's brackets instead.
-            let boxes: Vec<_> = if self.hud.targeting.target().is_some() {
-                Vec::new()
-            } else {
-                senses
-                    .tracks
-                    .iter()
-                    .filter(|t| t.is_confirmed(CONFIRM_HITS))
-                    .map(|t| {
-                        BoxInstance::new(&t.rect, crate::hud::outline_color(t.label.category()))
-                    })
-                    .collect()
-            };
-            self.box_pass.set_boxes(context, &boxes);
         }
         if senses.tracks_changed || senses.environment_changed {
             self.update_ranges(senses);
@@ -441,7 +443,8 @@ impl Vision for RedEye {
             self.hud.voice.heard = Some((heard.recognition.phrase.clone(), heard.accepted, time));
         }
 
-        // Lay out the HUD once; each eye composites it.
+        // Lay out the HUD once; each eye composites it, and draws the boxes
+        // and brackets of the objects it marks.
         let rates = senses.rates;
         let telemetry = Telemetry {
             render_hz: rates.render_hz,
@@ -452,6 +455,8 @@ impl Vision for RedEye {
         self.hud_canvas.render(context, encoder, time as f64, |ui| {
             hud.draw(ui, time, tracks, &telemetry)
         });
+        self.box_pass
+            .set_boxes(context, &hud::outlines(&self.hud.annotations));
     }
 
     fn placement_distance(&self) -> f32 {
@@ -464,17 +469,41 @@ impl Vision for RedEye {
             self.grade_pass
                 .draw(pass, &grade, eye.placement, self.time, eye.linear_target);
         }
-        // Boxes where their frames saw their objects; the outlined object's
-        // mesh where it is in the world, from this eye.
-        let boxes = eye.place(self.tracks_head.as_ref());
-        self.box_pass.draw(pass, boxes, eye.extent, BOX_THICKNESS);
+        // The outlined object's mesh where it is in the world, from this
+        // eye.
         self.mesh
             .draw(pass, &eye.eye, eye.fov, self.time, eye.linear_target);
-        // The HUD as of now: its panels hold still with the head, rather
-        // than jumping with each detection. Its labels and brackets trail
-        // their objects by a detection's latency.
-        self.hud_canvas
-            .composite(pass, eye.placement, eye.linear_target, 1.0);
+        // Each marked object's box or brackets and labels on a plane at its
+        // depth, from where its frame saw it: on it in both eyes, and still
+        // in the world as the head turns until the next detection.
+        for (i, a) in self.hud.annotations.iter().enumerate() {
+            let depth = (self.depths.get(&a.track))
+                .copied()
+                .unwrap_or(self.placement_distance);
+            let placement = eye.place_at(self.tracks_head.as_ref(), depth);
+            let i = i as u32;
+            self.box_pass
+                .draw_range(pass, i..i + 1, placement, eye.extent, BOX_THICKNESS);
+            self.hud_canvas.composite_region(
+                pass,
+                placement,
+                eye.linear_target,
+                1.0,
+                hud::LABELS,
+                a.clip,
+            );
+        }
+        // The panels as of now, holding still with the head rather than
+        // jumping with each detection.
+        let panels = eye.place_at(None, PANEL_DISTANCE);
+        self.hud_canvas.composite_region(
+            pass,
+            panels,
+            eye.linear_target,
+            1.0,
+            hud::PANELS,
+            Canvas::WHOLE,
+        );
     }
 
     fn restyle_passthrough(&mut self) -> Option<gpu::xr::PassthroughStyle> {

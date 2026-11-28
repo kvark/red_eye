@@ -15,12 +15,12 @@
 pub mod targeting;
 pub mod view;
 
-pub use view::{Hud, Telemetry, Voice};
+pub use view::{Annotation, Hud, LABELS, PANELS, Telemetry, Voice, canvas_size};
 
 use blade_graphics as gpu;
 use mar_core::hud::canvas::Canvas;
 use mar_core::perception::track::Track;
-use mar_core::render::{Overlay, Placement};
+use mar_core::render::{BoxInstance, BoxPass, Overlay, Placement};
 
 /// The mechanics catalogued in `docs/concept.md`, in its order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,15 +68,26 @@ pub fn outline_color(category: mar_core::perception::Category) -> [f32; 4] {
     }
 }
 
-/// One HUD frame as a [`mar_core::render::Overlay`]: lays out `hud` on the
-/// canvas before the pass and composites it within.
+/// One HUD frame as a [`mar_core::render::Overlay`], for an image with
+/// everything on one plane (a photo): lays out `hud` on the canvas before
+/// the pass, and draws its panels, its objects' boxes and their labels
+/// within. The headset app places each object's at its own depth instead.
 pub struct HudOverlay<'a> {
     pub canvas: &'a mut Canvas,
+    pub boxes: &'a mut BoxPass,
     pub hud: &'a mut Hud,
     /// Seconds, the HUD's clock.
     pub now: f32,
     pub tracks: &'a [Track],
     pub telemetry: Telemetry,
+    /// The target's size in pixels, and box line thickness in them.
+    pub target_size: [u32; 2],
+    pub thickness: f32,
+}
+
+/// The boxes and brackets of `annotations`, in their order.
+pub fn outlines(annotations: &[Annotation]) -> Vec<BoxInstance> {
+    annotations.iter().map(|a| a.outline).collect()
 }
 
 impl Overlay for HudOverlay<'_> {
@@ -86,6 +97,8 @@ impl Overlay for HudOverlay<'_> {
         self.canvas.render(context, encoder, now as f64, |ui| {
             hud.draw(ui, now, tracks, telemetry)
         });
+        self.boxes
+            .set_boxes(context, &outlines(&self.hud.annotations));
     }
 
     fn draw(
@@ -94,7 +107,13 @@ impl Overlay for HudOverlay<'_> {
         placement: Placement,
         linear_target: bool,
     ) {
-        self.canvas.composite(pass, placement, linear_target, 1.0);
+        let whole = Canvas::WHOLE;
+        self.canvas
+            .composite_region(pass, placement, linear_target, 1.0, PANELS, whole);
+        self.boxes
+            .draw(pass, placement, self.target_size, self.thickness);
+        self.canvas
+            .composite_region(pass, placement, linear_target, 1.0, LABELS, whole);
     }
 
     fn submitted(&mut self, sync_point: &gpu::SyncPoint) {

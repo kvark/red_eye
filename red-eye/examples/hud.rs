@@ -82,7 +82,7 @@ use mar_core::perception::dfine::Dfine;
 use mar_core::perception::track::{Tracker, TrackerConfig};
 use mar_core::perception::yolox::{Config, Yolox};
 use mar_core::perception::{Detector, Label};
-use mar_core::render::{Overlay, WireframeOverlay, WireframePass, WireframeStyle};
+use mar_core::render::{BoxPass, Overlay, WireframeOverlay, WireframePass, WireframeStyle};
 use red_eye::hud::HudOverlay;
 use red_eye::hud::{Hud, Telemetry};
 
@@ -138,10 +138,11 @@ fn main() {
     let pixels_per_point = frame.width as f32 / 1280.0;
     let mut canvas = Canvas::new(
         &context,
-        [frame.width, frame.height],
+        red_eye::hud::canvas_size([frame.width, frame.height]),
         pixels_per_point,
         blade_graphics::TextureFormat::Rgba8Unorm,
     );
+    let mut box_pass = BoxPass::new(&context, blade_graphics::TextureFormat::Rgba8Unorm);
     let mut hud = Hud::default();
     hud.set_target(Some(target), 0.0);
 
@@ -193,10 +194,13 @@ fn main() {
         });
         let mut overlay = HudOverlay {
             canvas: &mut canvas,
+            boxes: &mut box_pass,
             hud: &mut hud,
             now,
             tracks: shown,
             telemetry,
+            target_size: [frame.width, frame.height],
+            thickness: (frame.width.max(frame.height) as f32 / 400.0).max(1.0),
         };
         let pixels = mar_core::render::render_offscreen(
             &context,
@@ -217,5 +221,6 @@ fn main() {
         println!("wrote {} ({:?})", path.display(), hud.targeting.phase());
     }
     canvas.destroy(&context);
+    box_pass.destroy(&context);
     wireframe.destroy(&context);
 }

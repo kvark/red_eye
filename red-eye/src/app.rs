@@ -24,6 +24,7 @@ use mar_shell::{CAPTURE_SIZE, Config, EyeView, Senses, Vision};
 use crate::hud::targeting::Phase;
 use crate::hud::{self, Hud, Telemetry};
 use crate::outline::{self, GridLock, Job, Outline, PLACEMENT_RANGE};
+use crate::target::{self, Memory};
 
 const DATA_DIR: &str = "/data/local/tmp/red_eye";
 
@@ -61,6 +62,14 @@ const CONFIRM_HITS: u32 = 2;
 
 /// Outline thickness in eye-buffer pixels.
 const BOX_THICKNESS: f32 = 3.0;
+
+/// How strongly a lost target's mesh still shows, where it was last seen.
+const LOST_OPACITY: f32 = 0.35;
+
+/// Seconds a fix on the target from its silhouette is preferred over one
+/// from its box: the box's middle mixes in what is behind, and the two
+/// disagree by a few degrees.
+const PRECISE_FIX: f32 = 1.5;
 
 /// The class to look for, by COCO name, beside voice commands:
 ///
@@ -142,20 +151,47 @@ pub struct RedEye {
     outline_due: bool,
     refit_due: bool,
     outline_generation: u64,
+    /// The named target in the world, once matched, and the target it is
+    /// of: naming another forgets it. When it was last fixed from its
+    /// silhouette.
+    memory: Option<Memory>,
+    memory_of: Option<Label>,
+    precise_fix: f32,
 }
 
 impl RedEye {
-    /// The object the HUD is about: the matched target when there is one,
-    /// else the one the wearer attends to.
+    /// The object the HUD is about: with a target named, the match, if
+    /// any; else the one the wearer attends to.
     fn outlined<'a>(&self, senses: &Senses<'a>) -> Option<&'a Track> {
         let tracks = senses.tracks;
-        if let Phase::Match { track, .. } = self.hud.targeting.phase()
-            && let Some(target) = tracks.iter().find(|t| t.id == track)
-        {
-            return Some(target);
+        if self.hud.targeting.target().is_some() {
+            let Phase::Match { track, .. } = self.hud.targeting.phase() else {
+                return None;
+            };
+            return tracks.iter().find(|t| t.id == track);
         }
         let current = self.focus.current()?;
         tracks.iter().find(|t| t.id == current)
+    }
+
+    /// The matched target's track, if any.
+    fn matched(&self) -> Option<TrackId> {
+        match self.hud.targeting.phase() {
+            Phase::Match { track, .. } => Some(track),
+            _ => None,
+        }
+    }
+
+    /// Remember the target seen at `point` in the world now, with its
+    /// size when measured.
+    fn remember(&mut self, track: TrackId, point: [f32; 3], size: Option<[f32; 2]>) {
+        let size = size.or(self.memory.and_then(|m| m.size));
+        self.memory = Some(Memory {
+            track,
+            point,
+            seen: self.time,
+            size,
+        });
     }
 
     /// The grade as the room's light wants it.
@@ -209,6 +245,9 @@ impl RedEye {
             ranges.insert(t.id, smooth(self.hud.ranges.get(&t.id), range));
             let s = s.clamp(*PLACEMENT_RANGE.start(), *PLACEMENT_RANGE.end());
             depths.insert(t.id, smooth(self.depths.get(&t.id), s));
+            if Some(t.id) == self.matched() && self.time - self.precise_fix > PRECISE_FIX {
+                self.remember(t.id, point, None);
+            }
         }
         // The outlined object's own range and depth, over its silhouette.
         if let Some((id, range, s)) = self.outlined_range
@@ -231,7 +270,10 @@ impl RedEye {
             return;
         };
         let Some(outlined) = self.outlined(senses) else {
-            self.mesh.clear();
+            // A lost target's mesh stays where it was last seen.
+            if self.memory.is_none() {
+                self.mesh.clear();
+            }
             self.outline_due = false;
             return;
         };
@@ -294,6 +336,12 @@ impl RedEye {
             return;
         }
         if let Some((s, point)) = outline.ranged {
+            // The silhouette's middle is a better fix on a target than its
+            // box's.
+            if Some(outline.track) == self.matched() {
+                self.remember(outline.track, point, Some(outline.size));
+                self.precise_fix = self.time;
+            }
             let target = s.clamp(*PLACEMENT_RANGE.start(), *PLACEMENT_RANGE.end());
             self.placement_distance += RANGE_SMOOTHING * (target - self.placement_distance);
             let offset = [0, 1, 2].map(|i| point[i] - outline.head.position[i]);
@@ -369,6 +417,9 @@ impl Vision for RedEye {
             outline_due: false,
             refit_due: false,
             outline_generation: 0,
+            memory: None,
+            memory_of: None,
+            precise_fix: f32::NEG_INFINITY,
         }
     }
 
@@ -392,6 +443,11 @@ impl Vision for RedEye {
     ) {
         let time = senses.time;
         self.time = time;
+        // A new target starts with nothing remembered.
+        if self.hud.targeting.target() != self.memory_of {
+            self.memory = None;
+            self.memory_of = self.hud.targeting.target();
+        }
         // Without the compositor's passthrough, RedEye draws the camera.
         if !senses.passthrough
             && let Some(frame) = senses.frame
@@ -418,7 +474,7 @@ impl Vision for RedEye {
         if senses.depth_changed || outlined != self.wire_track {
             self.outline_due = true;
             self.refit_due |= senses.depth_changed;
-            if outlined.is_none() {
+            if outlined.is_none() && self.memory.is_none() {
                 self.mesh.clear();
             }
             self.wire_track = outlined;
@@ -442,6 +498,18 @@ impl Vision for RedEye {
             }
             self.hud.voice.heard = Some((heard.recognition.phrase.clone(), heard.accepted, time));
         }
+
+        // The target, where it is from the head now; its mesh faint while
+        // it is lost.
+        self.hud.sighting = match (self.memory, senses.camera) {
+            (Some(memory), Some(camera)) => {
+                Some(target::sight(&memory, &senses.head, camera, time))
+            }
+            _ => None,
+        };
+        self.hud.target_size = self.memory.and_then(|m| m.size);
+        let lost = self.memory.is_some() && self.matched().is_none();
+        self.mesh.set_opacity(if lost { LOST_OPACITY } else { 1.0 });
 
         // Lay out the HUD once; each eye composites it, and draws the boxes
         // and brackets of the objects it marks.
@@ -477,10 +545,19 @@ impl Vision for RedEye {
         // depth, from where its frame saw it: on it in both eyes, and still
         // in the world as the head turns until the next detection.
         for (i, a) in self.hud.annotations.iter().enumerate() {
-            let depth = (self.depths.get(&a.track))
-                .copied()
-                .unwrap_or(self.placement_distance);
-            let placement = eye.place_at(self.tracks_head.as_ref(), depth);
+            let placement = match a.fixed {
+                // A remembered spot, laid out from the head now.
+                Some(depth) => {
+                    let depth = depth.clamp(*PLACEMENT_RANGE.start(), *PLACEMENT_RANGE.end());
+                    eye.place_at(None, depth)
+                }
+                None => {
+                    let depth = (self.depths.get(&a.track))
+                        .copied()
+                        .unwrap_or(self.placement_distance);
+                    eye.place_at(self.tracks_head.as_ref(), depth)
+                }
+            };
             let i = i as u32;
             self.box_pass
                 .draw_range(pass, i..i + 1, placement, eye.extent, BOX_THICKNESS);
@@ -516,13 +593,16 @@ impl Vision for RedEye {
 
     fn status(&self) -> String {
         format!(
-            "exposure {:.2}, fit {:.3?}, sliced depth {:.2?} m, plane {:.2} m, ranges {:.1?} | {:?}",
+            "exposure {:.2}, fit {:.3?}, sliced depth {:.2?} m, plane {:.2} m, ranges {:.1?} | {:?}, sighting {:.1?}",
             self.exposure,
             self.fit.map(|f| (f.scale, f.offset)),
             self.sliced_depth,
             self.placement_distance,
             self.hud.ranges.values().collect::<Vec<_>>(),
-            self.hud.targeting.phase()
+            self.hud.targeting.phase(),
+            self.hud
+                .sighting
+                .map(|s| (s.range, s.bearing, s.uv.is_some(), s.since_seen)),
         )
     }
 

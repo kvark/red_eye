@@ -16,6 +16,7 @@
 
 pub mod hud;
 pub mod outline;
+pub mod target;
 
 #[cfg(target_os = "android")]
 mod app;

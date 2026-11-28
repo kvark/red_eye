@@ -78,6 +78,9 @@ pub struct Outline {
     /// Its surface in the world, as `render::MeshPass` draws it: a triangle
     /// list of positions with coverage, 1 on the object.
     pub mesh: Vec<[f32; 4]>,
+    /// Its width along the grid's level axis and its height, in metres,
+    /// over the mesh.
+    pub size: [f32; 2],
     /// Its camera depth and nearest point, ranged over the silhouette.
     pub ranged: Option<(f32, Vec3)>,
     /// A fresh whole-image fit, when one was asked for and succeeded.
@@ -194,6 +197,7 @@ pub fn cut(job: &Job) -> Option<Outline> {
     Some(Outline {
         track: job.track,
         mesh,
+        size: [right - left, high - low],
         ranged,
         refit,
         sliced_depth,
@@ -302,6 +306,7 @@ mod tests {
         let span = xs.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b))
             - xs.iter().fold(f32::INFINITY, |a, &b| a.min(b));
         assert!((span - 0.5).abs() < 0.15, "{span}");
+        assert!((outline.size[0] - span).abs() < 0.1, "{:?}", outline.size);
         assert!(outline.grid.spacing > 0.0);
         // The same object keeps its grid's anchor on the next cut.
         let again = cut(&Job {

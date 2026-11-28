@@ -4,9 +4,19 @@
 //! of that class is a candidate, and one becomes the match. The match
 //! sticks to its track while the track lives, so the lock does not hop
 //! between two motorcycles from frame to frame.
+//!
+//! The tracker loses objects and finds them again as new tracks, often
+//! within a few frames. A match outlives its track by [`HANDOVER`]: held
+//! while nothing replaces it, and handed to a new track of the class
+//! without starting over, so the lock does not replay its animation each
+//! time.
 
-use mar_core::perception::Label;
 use mar_core::perception::track::{Track, TrackId};
+use mar_core::perception::{Label, Rect};
+
+/// Seconds a match is held after its track is lost, and within which a new
+/// track of the class takes it over as the same lock.
+pub const HANDOVER: f32 = 1.0;
 
 /// Where targeting is, with the time (seconds) it got there, which drives
 /// the HUD's typing animations.
@@ -26,6 +36,12 @@ pub struct Targeting {
     /// Frames a track must be seen in before it can match.
     pub confirm_hits: u32,
     phase: Phase,
+    /// Where the match was last seen, and when: a lost match is held, and
+    /// handed over, from these.
+    last_rect: Option<Rect>,
+    last_seen: f32,
+    /// When the lock began, kept through handovers.
+    locked_since: f32,
 }
 
 impl Default for Targeting {
@@ -34,6 +50,9 @@ impl Default for Targeting {
             target: None,
             confirm_hits: 2,
             phase: Phase::Idle,
+            last_rect: None,
+            last_seen: f32::NEG_INFINITY,
+            locked_since: 0.0,
         }
     }
 }
@@ -54,6 +73,8 @@ impl Targeting {
             return;
         }
         self.target = target;
+        self.last_rect = None;
+        self.last_seen = f32::NEG_INFINITY;
         self.phase = match target {
             Some(_) => Phase::Searching { since: now },
             None => Phase::Idle,
@@ -71,23 +92,43 @@ impl Targeting {
                 .iter()
                 .filter(|t| t.label == target && t.is_confirmed(self.confirm_hits))
         };
-        self.phase = match self.phase {
-            // Keep the matched track while it lives, even through a few
-            // unconfirmed frames: the tracker already drops it once lost.
-            Phase::Match { track, since } if tracks.iter().any(|t| t.id == track) => {
-                Phase::Match { track, since }
-            }
-            _ => match candidates().max_by(|a, b| a.rect.area().total_cmp(&b.rect.area())) {
-                // The largest candidate: the nearest, most likely.
-                Some(best) => Phase::Match {
+        // Keep the matched track while it lives, even through a few
+        // unconfirmed frames: the tracker already drops it once lost.
+        if let Phase::Match { track, .. } = self.phase
+            && let Some(t) = tracks.iter().find(|t| t.id == track)
+        {
+            self.last_rect = Some(t.rect);
+            self.last_seen = now;
+            return self.phase;
+        }
+        let recent = now - self.last_seen < HANDOVER;
+        // The candidate over where the match was, when it was just lost;
+        // else the largest: the nearest, most likely.
+        let overlap = |t: &&Track| match self.last_rect {
+            Some(ref r) if recent => t.rect.iou(r),
+            _ => 0.0,
+        };
+        let best = candidates().max_by(|a, b| {
+            (overlap(a), a.rect.area())
+                .partial_cmp(&(overlap(b), b.rect.area()))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        self.phase = match (best, self.phase) {
+            (Some(best), _) => {
+                if !recent {
+                    self.locked_since = now;
+                }
+                self.last_rect = Some(best.rect);
+                self.last_seen = now;
+                Phase::Match {
                     track: best.id,
-                    since: now,
-                },
-                None => match self.phase {
-                    Phase::Searching { since } => Phase::Searching { since },
-                    _ => Phase::Searching { since: now },
-                },
-            },
+                    since: self.locked_since,
+                }
+            }
+            // Lost a moment ago: hold the lock.
+            (None, Phase::Match { track, since }) if recent => Phase::Match { track, since },
+            (None, Phase::Searching { since }) => Phase::Searching { since },
+            (None, _) => Phase::Searching { since: now },
         };
         self.phase
     }
@@ -150,15 +191,51 @@ mod tests {
                 since: 1.0
             }
         );
-        // The matched track is gone: the next candidate takes over.
+        // The matched track is gone: the next candidate takes over, as the
+        // same lock.
         assert_eq!(
-            t.update(&[track(2, 3, 4, 0.4)], 3.0),
+            t.update(&[track(2, 3, 4, 0.4)], 2.5),
             Phase::Match {
                 track: 2,
-                since: 3.0
+                since: 1.0
+            }
+        );
+        // Lost with nothing to take over: held a moment, then searching.
+        assert_eq!(
+            t.update(&[], 3.0),
+            Phase::Match {
+                track: 2,
+                since: 1.0
             }
         );
         assert_eq!(t.update(&[], 4.0), Phase::Searching { since: 4.0 });
+        // Found again long after: a new lock.
+        assert_eq!(
+            t.update(&[track(5, 3, 3, 0.2)], 6.0),
+            Phase::Match {
+                track: 5,
+                since: 6.0
+            }
+        );
+    }
+
+    #[test]
+    fn a_handover_prefers_the_track_where_the_match_was() {
+        let mut t = Targeting::default();
+        t.set_target(Some(MOTORCYCLE), 0.0);
+        // Matched at the top left.
+        t.update(&[track(1, 3, 3, 0.2)], 1.0);
+        // Lost; a bigger one elsewhere, and a new track over the old spot.
+        let mut elsewhere = track(2, 3, 3, 0.3);
+        elsewhere.rect = Rect::new(0.6, 0.6, 0.9, 0.9);
+        let again = track(3, 3, 3, 0.19);
+        assert_eq!(
+            t.update(&[elsewhere, again], 1.3),
+            Phase::Match {
+                track: 3,
+                since: 1.0
+            }
+        );
     }
 
     #[test]

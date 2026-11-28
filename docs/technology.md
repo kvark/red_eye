@@ -418,12 +418,21 @@ into `blade-egui`, so Starcom and RedEye share it, is a later Blade change.
   class name around the matched object. Positions and sizes are fractions
   of a layer. A dark offset copy under every glyph keeps text legible
   over bright passthrough.
-- **Targeting** (`hud::targeting`): a named COCO class. The largest
-  confirmed track of that class matches, and the match sticks to its track
-  while the track lives. Until voice commands land, the XR app reads the
-  name from `/data/local/tmp/red_eye/target`. While no target is named,
-  debug boxes outline every confirmed track; once one is, the HUD's
-  brackets take over.
+- **Targeting** (`hud::targeting`, `target`): a named COCO class, by
+  voice or from `/data/local/tmp/red_eye/target`. The largest confirmed
+  track of that class matches, and the match sticks to its track while the
+  track lives. The tracker often loses an object and finds it again as a
+  new track, so a lost match is held for a second and handed to a new
+  track of the class (the one over where it was, if any) as the same lock.
+  While no target is named, every confirmed track gets a box, and the
+  object in focus the mesh. Once one is named, only the target is outlined:
+  - the brackets close in on it as it matches, and an assessment block
+    types out its class, range, measured height and width, and bearing;
+  - RedEye remembers where in the world it was last seen, from its
+    silhouette (its box's middle as a fallback). Lost, its mesh stays there,
+    faint, and the HUD marks the spot "LAST KNOWN" when it is in view, or
+    blinks an arrow at the edge of view towards it with its bearing and
+    range. Naming another target forgets it.
 - **Font**: Share Tech Mono (Carrois Type Design, SIL OFL 1.1, bundled with
   its licence in `assets/fonts/`), loaded into egui unmodified.
 - **Next: voice commands** ("track the motorcycle") through Moonshine-tiny

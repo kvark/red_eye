@@ -6,7 +6,11 @@
 //!   out line by line whenever it changes.
 //! - One large state word bottom-centre with a block cursor: "MATCH" once
 //!   the target is found, "SCANNING" while it is not.
-//! - Corner brackets around the matched object, with its class name.
+//! - Corner brackets around the matched object, with its class name,
+//!   closing in on it as it matches, and an assessment block bottom-left:
+//!   its class, range, measured height and width, and bearing.
+//! - A lost target's last known place: a marker on it when in view, else an
+//!   arrow at the edge of view towards it, with its bearing and range.
 //! - With no target named, each confirmed track's class and confidence
 //!   above its outline.
 //!
@@ -47,10 +51,25 @@ pub struct Annotation {
     pub outline: BoxInstance,
     /// The part of the image its labels take in the [`LABELS`] layer.
     pub clip: [f32; 4],
+    /// Placed as of now at this depth along the camera's axis, rather than
+    /// from the track's frame at the track's depth: a remembered spot,
+    /// laid out where it is from the head now.
+    pub fixed: Option<f32>,
 }
 
 /// Bracket arms, as a share of the bracketed box's shorter side.
 const BRACKET_ARM: f32 = 0.25;
+
+/// Seconds the brackets take to close in on a new match, and how far out
+/// (a share of the image) they start.
+const LOCK_TIME: f32 = 0.45;
+const LOCK_REACH: f32 = 0.35;
+
+/// Half the size of a lost target's marker, a share of the image.
+const MARKER: f32 = 0.035;
+
+/// Quieter white, for what is remembered rather than seen.
+const REMEMBERED: [f32; 4] = [0.75, 0.75, 0.75, 0.75];
 
 /// Telemetry the number blocks report alongside their filler.
 #[derive(Clone, Copy, Debug, Default)]
@@ -79,6 +98,10 @@ pub struct Hud {
     pub voice: Voice,
     /// Each marked object's outline and labels, as of the last layout.
     pub annotations: Vec<Annotation>,
+    /// Where the target is remembered from the head now, while there is
+    /// one, and its measured width and height.
+    pub sighting: Option<crate::target::Sighting>,
+    pub target_size: Option<[f32; 2]>,
     small: grid::Glyphs,
     large: grid::Glyphs,
 }
@@ -281,6 +304,11 @@ impl Hud {
             Phase::Match { track, .. } => tracks.iter().find(|t| t.id == track),
             _ => None,
         };
+        // Searching with a remembered target: it was seen, and is lost.
+        let lost = match phase {
+            Phase::Searching { .. } => self.sighting,
+            _ => None,
+        };
         let stack = [
             format!("SCAN MODE {}", digits(20, 1, 0)),
             format!(
@@ -289,12 +317,14 @@ impl Hud {
             ),
             match phase {
                 Phase::Idle => "STATUS: STANDBY".to_owned(),
+                Phase::Searching { .. } if lost.is_some() => "STATUS: TARGET LOST".to_owned(),
                 Phase::Searching { .. } => "STATUS: SEARCHING".to_owned(),
                 Phase::Match { .. } => "STATUS: LOCKED".to_owned(),
             },
-            match matched {
-                Some(t) => format!("PROBABILITY {:.4}", t.score),
-                None => String::new(),
+            match (matched, lost) {
+                (Some(t), _) => format!("PROBABILITY {:.4}", t.score),
+                (None, Some(s)) => format!("LAST SEEN {:03.0} S", s.since_seen),
+                (None, None) => String::new(),
             },
         ];
         let origin = at(0.62, 0.40);
@@ -345,12 +375,22 @@ impl Hud {
                     track: t.id,
                     outline: BoxInstance::new(&t.rect, color),
                     clip: clip(Rect::from_min_max(origin, end + vec2(0.0, row))),
+                    fixed: None,
                 });
             }
         }
 
-        // Brackets and a name around the matched object, and its range.
-        if let Some(t) = matched {
+        // Brackets and a name around the matched object, and its range. The
+        // brackets close in on it from further out as it matches.
+        if let (Some(t), Phase::Match { since, .. }) = (matched, phase) {
+            let k = ((now - since) / LOCK_TIME).clamp(0.0, 1.0);
+            let reach = LOCK_REACH * (1.0 - k).powi(3);
+            let closing = mar_core::perception::Rect::new(
+                t.rect.min[0] - reach,
+                t.rect.min[1] - reach,
+                t.rect.max[0] + reach,
+                t.rect.max[1] + reach,
+            );
             let label = t.label.name().to_uppercase();
             let origin = label_at(t.rect.min[0], t.rect.min[1], row * 1.2);
             let end = text.write(ui, origin, &label, TEXT);
@@ -363,9 +403,87 @@ impl Hud {
             }
             self.annotations.push(Annotation {
                 track: t.id,
-                outline: BoxInstance::brackets(&t.rect, [1.0; 4], BRACKET_ARM),
+                outline: BoxInstance::brackets(&closing, [1.0; 4], BRACKET_ARM),
                 clip: clip(area),
+                fixed: None,
             });
+
+            // Bottom left: the assessment, typed out as it matches.
+            let origin = at(0.04, 0.58);
+            text.write(ui, origin, "ASSESSMENT:", TEXT);
+            let rule_y = origin.y + row * 1.15;
+            text.line(
+                pos2(origin.x, rule_y),
+                pos2(origin.x + text.cell.x * 19.0, rule_y),
+                1.0,
+                DIM,
+            );
+            let mut lines = vec![format!("CLASS   {label}")];
+            if let Some(range) = self.ranges.get(&t.id) {
+                lines.push(format!("RANGE   {range:05.2} M"));
+            }
+            if let Some([width, height]) = self.target_size {
+                lines.push(format!("HEIGHT  {height:05.2} M"));
+                lines.push(format!("WIDTH   {width:05.2} M"));
+            }
+            if let Some(s) = self.sighting {
+                lines.push(format!("BEARING {:+04.0} DEG", s.bearing));
+            }
+            let mut elapsed = now - since - LOCK_TIME;
+            for (i, l) in lines.iter().enumerate() {
+                let typed = Typewriter::new(l.as_str());
+                let at = origin + vec2(0.0, row * (1.4 + i as f32));
+                text.write(ui, at, typed.visible(elapsed), TEXT);
+                elapsed -= l.chars().count() as f32 / typed.chars_per_second;
+            }
+        }
+
+        // A lost target: a marker on its last known place when in view,
+        // else an arrow at the edge of view towards it.
+        if let Some(s) = lost {
+            match s.uv {
+                Some(uv) => {
+                    let spot = mar_core::perception::Rect::new(
+                        uv[0] - MARKER,
+                        uv[1] - MARKER * w / h,
+                        uv[0] + MARKER,
+                        uv[1] + MARKER * w / h,
+                    );
+                    let label = format!("LAST KNOWN {:.1} M", s.range);
+                    let origin = label_at(spot.min[0], spot.min[1], row * 1.2);
+                    let end = text.write(ui, origin, &label, DIM);
+                    self.annotations.push(Annotation {
+                        track: 0,
+                        outline: BoxInstance::brackets(&spot, REMEMBERED, 0.3),
+                        clip: clip(Rect::from_min_max(origin, end + vec2(0.0, row))),
+                        fixed: Some(s.depth),
+                    });
+                }
+                // Blinking, to be noticed at the edge of view.
+                None if (now * 2.0).fract() < 0.7 => {
+                    let tip = at(s.edge[0], s.edge[1]);
+                    // From the middle out, in pixels: the image is not square.
+                    let out = tip - canvas.center();
+                    let d = out / out.length().max(1.0);
+                    let side = vec2(-d.y, d.x);
+                    let size = row * 1.2;
+                    for back in [0.0, 0.6] {
+                        let point = tip - d * (size * back);
+                        let wing = point - d * size;
+                        text.line(point, wing + side * size * 0.7, 2.0, TEXT);
+                        text.line(point, wing - side * size * 0.7, 2.0, TEXT);
+                    }
+                    let label = format!("TARGET {:+04.0} DEG {:.1} M", s.bearing, s.range);
+                    let width = text.cell.x * label.chars().count() as f32;
+                    let middle = tip - d * (size * 3.5);
+                    let origin = pos2(
+                        (middle.x - width * 0.5).clamp(canvas.min.x, canvas.max.x - width),
+                        middle.y - row * 0.5,
+                    );
+                    text.write(ui, origin, &label, TEXT);
+                }
+                None => {}
+            }
         }
         text.finish(ui);
 

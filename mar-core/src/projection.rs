@@ -111,16 +111,24 @@ impl CameraModel {
     /// normalised image coordinates (0..1, y down), or `None` behind the
     /// camera.
     pub fn project(&self, point: Vec3) -> Option<[f32; 2]> {
+        let (uv, depth) = self.locate(point);
+        (depth > 0.0).then_some(uv)
+    }
+
+    /// Where a point in the head's frame is from the camera: where it
+    /// shows in the image, in normalised image coordinates (outside 0..1
+    /// when out of view, and meaningless when behind), and its depth along
+    /// the camera's axis (not positive when behind).
+    pub fn locate(&self, point: Vec3) -> ([f32; 2], f32) {
         let offset = [0, 1, 2].map(|i| point[i] - self.position[i]);
         let p = rotate(conjugate(self.orientation), offset);
-        if p[2] <= 0.0 {
-            return None;
-        }
         let [w, h] = self.size.map(|s| s as f32);
-        Some([
-            (self.focal[0] * p[0] / p[2] + self.principal[0]) / w,
-            (self.focal[1] * p[1] / p[2] + self.principal[1]) / h,
-        ])
+        let z = if p[2].abs() < 1e-6 { 1e-6 } else { p[2] };
+        let uv = [
+            (self.focal[0] * p[0] / z + self.principal[0]) / w,
+            (self.focal[1] * p[1] / z + self.principal[1]) / h,
+        ];
+        (uv, p[2])
     }
 
     /// The ray through `uv` (normalised image coordinates, y down), in the
@@ -390,6 +398,10 @@ mod tests {
         let p = camera.project([0.5, 0.5, -2.0]).unwrap();
         assert!(p[0] > 0.5 && p[1] < 0.5, "{p:?}");
         assert_eq!(camera.project([0.0, 0.0, 1.0]), None);
+        // Out of view to the right, 2 m along the axis; and behind.
+        let (uv, depth) = camera.locate([3.0, 0.0, -2.0]);
+        assert!(uv[0] > 1.0 && (depth - 2.0).abs() < 1e-6, "{uv:?} {depth}");
+        assert!(camera.locate([0.0, 0.0, 1.0]).1 < 0.0);
         // A ray and its projection agree.
         let uv = [0.3, 0.7];
         let r = camera.ray(uv);

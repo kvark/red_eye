@@ -602,6 +602,9 @@ pub struct MeshPass {
     /// The slot holding the newest mesh, and when it arrived.
     current: usize,
     arrived: f32,
+    /// Over everything: a mesh of something remembered rather than seen
+    /// draws fainter.
+    opacity: f32,
 }
 
 impl MeshPass {
@@ -640,6 +643,7 @@ impl MeshPass {
             slots: [slot(), slot()],
             current: 0,
             arrived: f32::NEG_INFINITY,
+            opacity: 1.0,
         }
     }
 
@@ -684,6 +688,11 @@ impl MeshPass {
         self.arrived = now;
     }
 
+    /// Draw at `opacity` from now on, 1 being as styled.
+    pub fn set_opacity(&mut self, opacity: f32) {
+        self.opacity = opacity;
+    }
+
     /// Draw nothing more until the next upload.
     pub fn clear(&mut self) {
         for slot in &mut self.slots {
@@ -712,6 +721,7 @@ impl MeshPass {
         let fade = ((now - self.arrived) / Self::FADE).clamp(0.0, 1.0);
         let previous = 1 - self.current;
         for (slot, alpha) in [(previous, 1.0 - fade), (self.current, fade)] {
+            let alpha = alpha * self.opacity;
             let slot = &self.slots[slot];
             if slot.count == 0 || alpha <= 0.0 {
                 continue;

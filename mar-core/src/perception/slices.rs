@@ -17,7 +17,7 @@
 use super::Rect;
 use super::dense::DepthMap;
 use super::environment::EnvironmentDepth;
-use crate::projection::{CameraModel, Pose, rotate};
+use crate::projection::{CameraModel, Pose, Vec3, rotate};
 
 /// The fit of relative inverse depth `r` to metric camera depth `s`:
 /// `1 / s = scale * r + offset`.
@@ -141,25 +141,50 @@ impl InverseFit {
     }
 }
 
+/// Where an object's grid is fixed in the world: a point, from which the
+/// slices are measured, and the level direction the vertical slices are
+/// measured along. Fixed while the object stays outlined, the grid holds
+/// still as the head moves, rather than being re-measured from the head at
+/// every depth frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anchor {
+    pub origin: Vec3,
+    pub right: Vec3,
+}
+
+impl Anchor {
+    /// At `origin`, across the view of a head at `head`: its right-hand
+    /// axis, made level, so vertical slices stay upright when it rolls.
+    pub fn facing(head: &Pose, origin: Vec3) -> Self {
+        let right = rotate(head.orientation, [1.0, 0.0, 0.0]);
+        let level = (right[0] * right[0] + right[2] * right[2]).sqrt().max(1e-6);
+        Self {
+            origin,
+            right: [right[0] / level, 0.0, right[2] / level],
+        }
+    }
+}
+
 /// The two fields slices are lines of, over a grid on the camera image:
 /// each pixel's height in the world (the base space's `y`, which points
-/// up), and its position along the head's horizontal right-hand axis.
-/// Lines of the first are horizontal slices; of the second, vertical ones
-/// across the view.
+/// up) above the anchor, and its distance along the anchor's level axis.
+/// Lines of the first are horizontal slices; of the second, vertical ones.
 pub struct Fields {
     pub height: DepthMap,
     pub side: DepthMap,
 }
 
 /// The [`Fields`] of what each pixel of a `width` × `height` grid over the
-/// camera image shows, within `region` (normalised image coordinates;
-/// elsewhere both are left at 0). `depth` gives each pixel's camera depth
-/// in metres from its relative inverse depth in `relative`.
+/// camera image shows, from a head at `head`, within `region` (normalised
+/// image coordinates; elsewhere both are left at 0). `depth` gives each
+/// pixel's camera depth in metres from its relative inverse depth in
+/// `relative`.
 pub fn fields(
     camera: &CameraModel,
     head: &Pose,
     relative: &DepthMap,
     depth: impl Fn(f32) -> Option<f32>,
+    anchor: &Anchor,
     region: Rect,
     width: u32,
     height: u32,
@@ -169,17 +194,14 @@ pub fn fields(
         side: DepthMap::new(width, height),
     };
     let origin = head.apply(camera.position);
-    // The head's right, level: vertical slices stay upright when it rolls.
-    let right = rotate(head.orientation, [1.0, 0.0, 0.0]);
-    let level = (right[0] * right[0] + right[2] * right[2]).sqrt().max(1e-6);
-    let right = [right[0] / level, 0.0, right[2] / level];
+    let from = [0, 1, 2].map(|i| origin[i] - anchor.origin[i]);
     let x0 = ((region.min[0] * width as f32).floor().max(0.0)) as u32;
     let x1 = ((region.max[0] * width as f32).ceil() as u32).min(width);
     let y0 = ((region.min[1] * height as f32).floor().max(0.0)) as u32;
     let y1 = ((region.max[1] * height as f32).ceil() as u32).min(height);
     // Each pixel's own values, or the last known along its row, so the
     // fields have no holes for the line widths to trip over.
-    let mut last = [origin[1], 0.0];
+    let mut last = [from[1], 0.0];
     for y in y0..y1 {
         for x in x0..x1 {
             let uv = [
@@ -188,10 +210,10 @@ pub fn fields(
             ];
             if let Some(s) = depth(relative.sample(uv[0], uv[1])) {
                 let direction = rotate(head.orientation, camera.ray(uv));
-                let offset = direction.map(|d| s * d);
+                let point = [0, 1, 2].map(|k| from[k] + s * direction[k]);
                 last = [
-                    origin[1] + offset[1],
-                    offset[0] * right[0] + offset[2] * right[2],
+                    point[1],
+                    point[0] * anchor.right[0] + point[2] * anchor.right[2],
                 ];
             }
             let i = (y * width + x) as usize;
@@ -200,6 +222,32 @@ pub fn fields(
         }
     }
     fields
+}
+
+/// How deep an object is, front to back, against how wide it is: a prior
+/// that keeps its slices' shape plausible when the fit to metres is off.
+pub const DEPTH_TO_WIDTH: f32 = 0.5;
+
+/// The fit to use over one object: anchored so its median relative depth
+/// `median` is at `distance` metres, with a scale that spreads its range
+/// of relative depth `low..high` over about [`DEPTH_TO_WIDTH`] of its
+/// `width` in metres. A fit over the whole image (`global`) sets the scale
+/// where it agrees with that within a factor of four, which it does when
+/// the headset's depth is good; close up, where it is not, the prior
+/// keeps the slices from bending wildly or going flat.
+pub fn object_fit(
+    global: Option<InverseFit>,
+    low: f32,
+    high: f32,
+    median: f32,
+    distance: f32,
+    width: f32,
+) -> InverseFit {
+    let distance = distance.max(0.1);
+    let half = (0.5 * DEPTH_TO_WIDTH * width).min(0.9 * distance);
+    let prior = (1.0 / (distance - half) - 1.0 / (distance + half)) / (high - low).max(1e-6);
+    let scale = global.map_or(prior, |fit| fit.scale.clamp(0.25 * prior, 4.0 * prior));
+    InverseFit { scale, offset: 0.0 }.anchored(median, distance)
 }
 
 /// Spacing of slices across an object of `extent` metres from top to
@@ -261,7 +309,17 @@ mod tests {
         };
         let relative = DepthMap::new(8, 6);
         let region = Rect::new(0.0, 0.0, 1.0, 1.0);
-        let field = fields(&camera(), &head, &relative, |_| Some(2.0), region, 64, 48);
+        let anchor = Anchor::facing(&head, [0.0; 3]);
+        let field = fields(
+            &camera(),
+            &head,
+            &relative,
+            |_| Some(2.0),
+            &anchor,
+            region,
+            64,
+            48,
+        );
         let at = |x: u32, y: u32| field.height.values[(y * 64 + x) as usize];
         let side = |x: u32, y: u32| field.side.values[(y * 64 + x) as usize];
         // Vertical slices of a wall facing the head are upright: one
@@ -286,7 +344,17 @@ mod tests {
         };
         let relative = DepthMap::new(8, 6);
         let region = Rect::new(0.0, 0.0, 1.0, 1.0);
-        let field = fields(&camera(), &head, &relative, |_| Some(2.0), region, 64, 48);
+        let anchor = Anchor::facing(&head, [0.0; 3]);
+        let field = fields(
+            &camera(),
+            &head,
+            &relative,
+            |_| Some(2.0),
+            &anchor,
+            region,
+            64,
+            48,
+        );
         let at = |x: u32, y: u32| field.height.values[(y * 64 + x) as usize];
         assert!(
             (at(0, 24) - at(63, 24)).abs() > 0.2,
@@ -305,6 +373,56 @@ mod tests {
         // The same change of inverse depth per unit of r.
         let step = |f: &InverseFit| 1.0 / f.depth(3.0).unwrap() - 1.0 / f.depth(2.0).unwrap();
         assert!((step(&anchored) - step(&fit)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn an_anchored_grid_stays_on_the_world_as_the_head_moves() {
+        // A wall 2 m ahead. The head steps 0.2 m right: the pixel at the
+        // image's centre now sees a point 0.2 m further along the wall, and
+        // the anchored grid says so, rather than re-centring on it.
+        let still = Pose {
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            position: [0.0, 1.6, 0.0],
+        };
+        let moved = Pose {
+            position: [0.2, 1.6, 0.0],
+            ..still
+        };
+        let anchor = Anchor::facing(&still, [0.0, 1.6, -2.0]);
+        let relative = DepthMap::new(8, 6);
+        let region = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let side_at_centre = |head: &Pose| {
+            let field = fields(
+                &camera(),
+                head,
+                &relative,
+                |_| Some(2.0),
+                &anchor,
+                region,
+                64,
+                48,
+            );
+            field.side.values[24 * 64 + 32]
+        };
+        let shift = side_at_centre(&moved) - side_at_centre(&still);
+        assert!((shift - 0.2).abs() < 0.02, "{shift}");
+    }
+
+    #[test]
+    fn an_object_fit_spreads_the_object_plausibly() {
+        // An object 0.4 m wide at 1 m, its relative depth spanning 2..3.
+        let fit = object_fit(None, 2.0, 3.0, 2.5, 1.0, 0.4);
+        assert!((fit.depth(2.5).unwrap() - 1.0).abs() < 1e-4);
+        let deep = fit.depth(2.0).unwrap() - fit.depth(3.0).unwrap();
+        assert!((deep - 0.2).abs() < 0.03, "{deep}");
+        // A wild global fit is reined in to four times the prior.
+        let wild = InverseFit {
+            scale: 100.0,
+            offset: -200.0,
+        };
+        let reined = object_fit(Some(wild), 2.0, 3.0, 2.5, 1.0, 0.4);
+        let prior = object_fit(None, 2.0, 3.0, 2.5, 1.0, 0.4);
+        assert!((reined.scale - 4.0 * prior.scale).abs() < 1e-4);
     }
 
     #[test]

@@ -36,7 +36,9 @@ impl Default for VadConfig {
             threshold_db: 12.0,
             min_level_db: -50.0,
             open_frames: 3,
-            close_frames: 20,
+            // 0.6 s: a pause between words ("target ... teddy bear") must
+            // not end the command.
+            close_frames: 30,
             preroll_frames: 10,
             min_voiced: 8,
             // The 2 s the model listens to.

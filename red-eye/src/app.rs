@@ -48,6 +48,24 @@ const FIT_GRID: [u32; 2] = [16, 12];
 /// range it and set the placement plane.
 const SILHOUETTE_SAMPLES: usize = 64;
 
+/// Pixels around each that Depth Anything's depth is averaged over, within
+/// the object, before slicing: its noise from frame to frame would
+/// otherwise wiggle every line.
+const SMOOTHING_RADIUS: u32 = 2;
+
+/// How many slices span an object before its grid's spacing is set again:
+/// fixed spacing holds the grid still, but an object that has grown or
+/// shrunk far enough (walked up to, walked away from) needs a new one.
+const SLICES_SPAN: std::ops::RangeInclusive<f32> = 6.0..=24.0;
+
+/// An outlined object's grid, fixed in the world while it stays outlined.
+#[derive(Clone, Copy, Debug)]
+struct GridLock {
+    track: mar_core::perception::track::TrackId,
+    anchor: slices::Anchor,
+    spacing: f32,
+}
+
 /// With this file in the data directory, touching it logs the scene the
 /// outline was cut from: the depth, the camera image, the box and the
 /// mask, for `mar-core/examples/silhouette.rs` to replay on the host.
@@ -135,6 +153,7 @@ pub struct RedEye {
     /// depth's own resolution: finer than the depth adds nothing, and the
     /// wireframe smooths its edge.
     wire_track: Option<mar_core::perception::track::TrackId>,
+    grid: Option<GridLock>,
     /// The outlined object's range over its silhouette, which the HUD
     /// shows for it rather than its box's.
     outlined_range: Option<(mar_core::perception::track::TrackId, f32)>,
@@ -324,8 +343,8 @@ impl RedEye {
         self.dump_scene(senses, relative, rect, outlined, &mask);
         // Range the object over its silhouette: its box's middle takes in
         // the background beside a near object. The placement plane follows.
-        if let Some((environment, _)) = senses.environment
-            && let Some((s, point)) = environment::mask_depth(
+        let ranged = senses.environment.and_then(|(environment, _)| {
+            environment::mask_depth(
                 environment,
                 camera,
                 &depth_head,
@@ -333,7 +352,8 @@ impl RedEye {
                 1,
                 SILHOUETTE_SAMPLES,
             )
-        {
+        });
+        if let Some((s, point)) = ranged {
             let target = s.clamp(*PLACEMENT_RANGE.start(), *PLACEMENT_RANGE.end());
             self.placement_distance += RANGE_SMOOTHING * (target - self.placement_distance);
             let offset = [0, 1, 2].map(|i| point[i] - depth_head.position[i]);
@@ -361,30 +381,58 @@ impl RedEye {
                 None => fit,
             });
         }
-        // Without the headset's depth, a flat object at the placement
-        // plane: level lines still, if straight.
-        let flat = self.placement_distance;
-        // The fit's shape, at the distance the headset ranges the object
-        // at (the placement plane follows it).
-        let fit = self
-            .fit
-            .zip(dense::masked_median(&mask, relative))
-            .map(|(fit, r)| {
-                if senses.environment.is_some() {
-                    fit.anchored(r, self.placement_distance)
-                } else {
-                    fit
-                }
+        // The object's depth in metres: the whole-image fit, reined in by
+        // its size, at the distance the headset ranges it at (the
+        // placement plane follows it).
+        let smooth = dense::smooth_within(relative, &mask, SMOOTHING_RADIUS);
+        let fit = dense::masked_range(&mask, &smooth)
+            .zip(dense::masked_median(&mask, &smooth))
+            .map(|((low, high), median)| {
+                let span = (rect.max[0] - rect.min[0]) * camera.size[0] as f32 / camera.focal[0];
+                slices::object_fit(
+                    self.fit,
+                    low,
+                    high,
+                    median,
+                    self.placement_distance,
+                    span * self.placement_distance,
+                )
             });
+        let flat = self.placement_distance;
         let depth = |r: f32| match fit {
             Some(fit) => fit.depth(r),
             None => Some(flat),
         };
+        // The grid is fixed to the object in the world when it is first
+        // outlined: at the point the headset ranged on its silhouette (or
+        // at the placement plane through its box's centre), across the
+        // view. It holds still as the head moves, rather than being
+        // measured afresh from the head at every depth frame.
+        let grid = match self.grid {
+            Some(grid) if grid.track == outlined.id => grid,
+            _ => {
+                let origin = ranged.map(|(_, point)| point).unwrap_or_else(|| {
+                    let centre = [
+                        0.5 * (rect.min[0] + rect.max[0]),
+                        0.5 * (rect.min[1] + rect.max[1]),
+                    ];
+                    let from = depth_head.apply(camera.position);
+                    let ray = projection::rotate(depth_head.orientation, camera.ray(centre));
+                    [0, 1, 2].map(|i| from[i] + self.placement_distance * ray[i])
+                });
+                GridLock {
+                    track: outlined.id,
+                    anchor: slices::Anchor::facing(&depth_head, origin),
+                    spacing: 0.0,
+                }
+            }
+        };
         let fields = slices::fields(
             camera,
             &depth_head,
-            relative,
+            &smooth,
             depth,
+            &grid.anchor,
             rect,
             relative.width,
             relative.height,
@@ -401,14 +449,17 @@ impl RedEye {
         self.wireframe
             .upload_fields(context, encoder, &mask, &fields.height, Some(&fields.side));
         self.wire_head = senses.depth_head;
-        // One spacing both ways, so the slices make a square grid.
-        let spacing = slices::spacing((high - low).max(right - left));
+        // One spacing both ways, so the slices make a square grid; kept
+        // while the object's size calls for about as many slices.
+        let extent = (high - low).max(right - left);
+        let mut grid = grid;
+        if grid.spacing <= 0.0 || !SLICES_SPAN.contains(&(extent / grid.spacing)) {
+            grid.spacing = slices::spacing(extent);
+        }
+        self.grid = Some(grid);
         self.wireframe_style = Some(WireframeStyle {
-            spacing,
-            cross_spacing: spacing,
-            // The horizontal slices rise slowly through the object, as a
-            // scan would; the vertical ones hold still.
-            phase: -(senses.time * 0.15).fract(),
+            spacing: grid.spacing,
+            cross_spacing: grid.spacing,
             highlight: 1,
             ..WireframeStyle::default()
         });
@@ -451,6 +502,7 @@ impl Vision for RedEye {
             tracks_head: None,
             wire_head: None,
             wire_track: None,
+            grid: None,
             outlined_range: None,
             dumped_scene: None,
         }

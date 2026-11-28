@@ -38,7 +38,8 @@ START, END = 1, 2
 
 # The command grammar. The verbs name a target; "cancel" drops it.
 VERBS = ["Track", "Target", "Find", "Lock on", "Lock onto", "Follow"]
-ARTICLES = ["the", "a", "that"]
+# None of them, too: people say "target teddy bear".
+ARTICLES = ["the", "a", "that", ""]
 CANCELS = ["Cancel", "Stop", "Stand down", "Abort"]
 # What people say for a COCO class that is not its name.
 SYNONYMS = {
@@ -72,7 +73,7 @@ def phrases(names):
         for spoken in [name] + SYNONYMS.get(name, []):
             for verb in VERBS:
                 for article in ARTICLES:
-                    yield "track", name, f"{verb} {article} {spoken}"
+                    yield "track", name, " ".join(w for w in (verb, article, spoken) if w)
     for cancel in CANCELS:
         yield "cancel", "-", cancel
 

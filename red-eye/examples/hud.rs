@@ -59,11 +59,14 @@ fn grid(frame: &mar_core::frame::Frame, mask: &Mask, relative: &DepthMap) -> sli
         offset: 0.0,
     };
     let everywhere = mar_core::perception::Rect::new(0.0, 0.0, 1.0, 1.0);
+    // The grid fixed at the objects' distance, straight ahead.
+    let anchor = slices::Anchor::facing(&head, [0.0, 1.6, -3.0]);
     slices::fields(
         &camera,
         &head,
         relative,
         |r| fit.depth(r),
+        &anchor,
         everywhere,
         mask.width,
         mask.height,

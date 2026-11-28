@@ -323,6 +323,55 @@ fn silhouette(
         .collect()
 }
 
+/// `depth` averaged over a box of `radius` pixels around each pixel that
+/// `mask` (of the same size) marks, from marked pixels only: an object's
+/// surface smoothed without its background bleeding in at the edges.
+/// Unmarked pixels keep their values.
+pub fn smooth_within(depth: &DepthMap, mask: &Mask, radius: u32) -> DepthMap {
+    assert_eq!(
+        (depth.width, depth.height),
+        (mask.width, mask.height),
+        "smoothing needs the mask at the depth's size"
+    );
+    let (w, h) = (depth.width as usize, depth.height as usize);
+    // Summed-area tables of the marked values and of the marks.
+    let mut sum = vec![0.0f64; (w + 1) * (h + 1)];
+    let mut count = vec![0u32; (w + 1) * (h + 1)];
+    for y in 0..h {
+        for x in 0..w {
+            let marked = mask.ids[y * w + x] != 0;
+            let i = (y + 1) * (w + 1) + x + 1;
+            sum[i] = sum[i - 1] + sum[i - (w + 1)] - sum[i - (w + 1) - 1]
+                + if marked {
+                    f64::from(depth.values[y * w + x])
+                } else {
+                    0.0
+                };
+            count[i] = count[i - 1] + count[i - (w + 1)] - count[i - (w + 1) - 1] + marked as u32;
+        }
+    }
+    let r = radius as usize;
+    let mut out = depth.clone();
+    for y in 0..h {
+        for x in 0..w {
+            if mask.ids[y * w + x] == 0 {
+                continue;
+            }
+            let (x0, x1) = (x.saturating_sub(r), (x + r + 1).min(w));
+            let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(h));
+            let area = |t: &dyn Fn(usize) -> f64| {
+                t(y1 * (w + 1) + x1) - t(y0 * (w + 1) + x1) - t(y1 * (w + 1) + x0)
+                    + t(y0 * (w + 1) + x0)
+            };
+            let n = area(&|i| f64::from(count[i]));
+            if n > 0.0 {
+                out.values[y * w + x] = (area(&|i| sum[i]) / n) as f32;
+            }
+        }
+    }
+    out
+}
+
 /// `frame`'s luminance, `0..=1`, averaged down to `width` × `height`: the
 /// image a depth map was made from, at its resolution, to read beside it.
 pub fn luma_map(frame: &crate::frame::Frame, width: u32, height: u32) -> DepthMap {
@@ -504,6 +553,44 @@ mod tests {
             (wrong as f32) < 0.03 * total as f32,
             "{wrong} of {total} wrong"
         );
+    }
+
+    #[test]
+    fn smoothing_stays_inside_the_mask() {
+        // A noisy object at about 5 on a background of 1.
+        let mut depth = DepthMap::new(16, 16);
+        depth.fill(|u, v| {
+            if (0.25..0.75).contains(&u) && (0.25..0.75).contains(&v) {
+                5.0 + if ((u * 16.0) as u32 + (v * 16.0) as u32).is_multiple_of(2) {
+                    0.4
+                } else {
+                    -0.4
+                }
+            } else {
+                1.0
+            }
+        });
+        let mut mask = Mask::new(16, 16);
+        mask.paint(1, |u, v| {
+            (0.25..0.75).contains(&u) && (0.25..0.75).contains(&v)
+        });
+        let smooth = smooth_within(&depth, &mask, 1);
+        for y in 0..16 {
+            for x in 0..16 {
+                let i = y * 16 + x;
+                if mask.ids[i] == 0 {
+                    assert_eq!(smooth.values[i], depth.values[i], "outside moved");
+                } else {
+                    // The checkerboard averages out, and the background
+                    // does not pull the edge down.
+                    assert!(
+                        (smooth.values[i] - 5.0).abs() < 0.25,
+                        "{x},{y}: {}",
+                        smooth.values[i]
+                    );
+                }
+            }
+        }
     }
 
     #[test]

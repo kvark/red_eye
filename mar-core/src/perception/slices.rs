@@ -169,6 +169,7 @@ impl Anchor {
 /// each pixel's height in the world (the base space's `y`, which points
 /// up) above the anchor, and its distance along the anchor's level axis.
 /// Lines of the first are horizontal slices; of the second, vertical ones.
+#[derive(Clone, Debug)]
 pub struct Fields {
     pub height: DepthMap,
     pub side: DepthMap,

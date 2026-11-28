@@ -15,6 +15,7 @@
 //! app runs without any of them, with less to show.
 
 pub mod hud;
+pub mod outline;
 
 #[cfg(target_os = "android")]
 mod app;

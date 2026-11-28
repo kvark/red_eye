@@ -12,10 +12,10 @@ use log::warn;
 use mar_core::grade::Grade;
 use mar_core::hud::canvas::Canvas;
 use mar_core::perception::Label;
-use mar_core::perception::dense::{self, DepthMap, Mask};
 use mar_core::perception::environment;
 use mar_core::perception::slices;
-use mar_core::perception::track::{FocusLock, Track};
+use mar_core::perception::track::{FocusLock, Track, TrackId};
+use mar_core::perception::worker::Background;
 use mar_core::projection::{self, Pose};
 use mar_core::render::{BoxInstance, BoxPass, GradePass, WireframePass, WireframeStyle};
 use mar_core::voice::Command;
@@ -23,6 +23,7 @@ use mar_shell::{CAPTURE_SIZE, Config, EyeView, Senses, Vision};
 
 use crate::hud::targeting::Phase;
 use crate::hud::{Hud, Telemetry};
+use crate::outline::{self, GridLock, Job, Outline, PLACEMENT_RANGE};
 
 const DATA_DIR: &str = "/data/local/tmp/red_eye";
 
@@ -32,44 +33,16 @@ const DATA_DIR: &str = "/data/local/tmp/red_eye";
 /// camera and eye, a degree or two for the right eye at arm's length.
 const PLACEMENT_DISTANCE: f32 = 1.5;
 
-/// The placement plane's limits: the depth sensor's useful range.
-const PLACEMENT_RANGE: std::ops::RangeInclusive<f32> = 0.3..=6.0;
-
 /// Share of a new measurement in each smoothed distance: the depth is
 /// noisy at object edges, and a plane that jumps shakes every overlay.
 const RANGE_SMOOTHING: f32 = 0.3;
-
-/// The grid of headset depth samples the slices' metric depth is fitted
-/// to, over the whole camera image, and how far each new fit moves the one
-/// in use.
-const FIT_GRID: [u32; 2] = [16, 12];
-
-/// Headset depth samples over the outlined object's silhouette, which
-/// range it and set the placement plane.
-const SILHOUETTE_SAMPLES: usize = 64;
-
-/// Pixels around each that Depth Anything's depth is averaged over, within
-/// the object, before slicing: its noise from frame to frame would
-/// otherwise wiggle every line.
-const SMOOTHING_RADIUS: u32 = 2;
-
-/// How many slices span an object before its grid's spacing is set again:
-/// fixed spacing holds the grid still, but an object that has grown or
-/// shrunk far enough (walked up to, walked away from) needs a new one.
-const SLICES_SPAN: std::ops::RangeInclusive<f32> = 6.0..=24.0;
-
-/// An outlined object's grid, fixed in the world while it stays outlined.
-#[derive(Clone, Copy, Debug)]
-struct GridLock {
-    track: mar_core::perception::track::TrackId,
-    anchor: slices::Anchor,
-    spacing: f32,
-}
 
 /// With this file in the data directory, touching it logs the scene the
 /// outline was cut from: the depth, the camera image, the box and the
 /// mask, for `mar-core/examples/silhouette.rs` to replay on the host.
 const DUMP_SCENE_FILE: &str = "dump_scene";
+
+/// How far each fresh whole-image fit to metres moves the one in use.
 const FIT_SMOOTHING: f32 = 0.5;
 
 /// How often the camera's brightness is checked for exposure, how much of
@@ -149,16 +122,21 @@ pub struct RedEye {
     /// head has carried the camera since.
     tracks_head: Option<Pose>,
     wire_head: Option<Pose>,
-    /// The track the outline was last cut for. The mask is cut at the
-    /// depth's own resolution: finer than the depth adds nothing, and the
-    /// wireframe smooths its edge.
-    wire_track: Option<mar_core::perception::track::TrackId>,
+    /// The track being outlined, and its grid.
+    wire_track: Option<TrackId>,
     grid: Option<GridLock>,
     /// The outlined object's range over its silhouette, which the HUD
     /// shows for it rather than its box's.
-    outlined_range: Option<(mar_core::perception::track::TrackId, f32)>,
+    outlined_range: Option<(TrackId, f32)>,
     /// When the scene was last dumped: the dump flag's modification time.
     dumped_scene: Option<std::time::SystemTime>,
+    /// Cutting the outline, off the display thread: whether a cut is due
+    /// (new depth, or a new object), whether it should refit the depth to
+    /// metres, and the last result applied.
+    outline_worker: Background<Option<Arc<Outline>>, Arc<Job>>,
+    outline_due: bool,
+    refit_due: bool,
+    outline_generation: u64,
 }
 
 impl RedEye {
@@ -233,91 +211,18 @@ impl RedEye {
         self.hud.ranges = ranges;
     }
 
-    /// Log the scene the outline is cut from, once each time the dump
-    /// flag is touched: the depth (16-bit hex, scaled to its range), the
-    /// camera image it was made from (8-bit hex), the box as detected and
-    /// as carried into the depth's frame, and the mask (one digit a pixel).
-    fn dump_scene(
-        &mut self,
-        senses: &Senses,
-        relative: &DepthMap,
-        rect: mar_core::perception::Rect,
-        outlined: &Track,
-        mask: &Mask,
-    ) {
-        let flag = Path::new(DATA_DIR).join(DUMP_SCENE_FILE);
-        let Ok(stamp) = std::fs::metadata(&flag).and_then(|m| m.modified()) else {
-            return;
-        };
-        if self.dumped_scene == Some(stamp) {
+    /// Hand the outlined object's cut to the worker, when one is due and
+    /// the worker is free, with the depth frame it is cut from.
+    fn request_outline(&mut self, senses: &Senses) {
+        if !self.outline_due || !self.outline_worker.ready() {
             return;
         }
-        self.dumped_scene = Some(stamp);
-        let (lo, hi) = relative
-            .values
-            .iter()
-            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| {
-                (lo.min(v), hi.max(v))
-            });
-        let r = |r: mar_core::perception::Rect| {
-            format!("{} {} {} {}", r.min[0], r.min[1], r.max[0], r.max[1])
-        };
-        log::info!(
-            "scenedump begin depth {} {} {lo} {hi} mask {} {} rect {} box {} label {}",
-            relative.width,
-            relative.height,
-            mask.width,
-            mask.height,
-            r(rect),
-            r(outlined.rect),
-            outlined.label.name().replace(' ', "_"),
-        );
-        let w = relative.width as usize;
-        for (y, row) in relative.values.chunks(w).enumerate() {
-            let hex: String = row
-                .iter()
-                .map(|&v| {
-                    format!(
-                        "{:04x}",
-                        (((v - lo) / (hi - lo).max(1e-9)) * 65535.0) as u16
-                    )
-                })
-                .collect();
-            log::info!("scenedump depth {y} {hex}");
-        }
-        if let Some(image) = senses.depth_image {
-            for (y, row) in image.values.chunks(image.width as usize).enumerate() {
-                let hex: String = row
-                    .iter()
-                    .map(|&v| format!("{:02x}", (v.clamp(0.0, 1.0) * 255.0) as u8))
-                    .collect();
-                log::info!("scenedump image {y} {hex}");
-            }
-        }
-        for (y, row) in mask.ids.chunks(mask.width as usize).enumerate() {
-            let digits: String = row.iter().map(|&id| char::from(b'0' + id.min(9))).collect();
-            log::info!("scenedump mask {y} {digits}");
-        }
-        log::info!("scenedump end");
-    }
-
-    /// Trace one object: the matched target when there is one, else the
-    /// one the wearer attends to. Its outline, and the edges of horizontal
-    /// slices through it ([`slices`]): the films' traced objects. Its
-    /// silhouette is cut from its box by depth; the slices are lines of
-    /// equal height in the world, from Depth Anything's shape scaled to
-    /// metres by the headset's depth.
-    fn update_wireframe(
-        &mut self,
-        context: &gpu::Context,
-        encoder: &mut gpu::CommandEncoder,
-        senses: &Senses,
-    ) {
         let (Some(relative), Some(camera)) = (senses.depth, senses.camera) else {
             return;
         };
         let Some(outlined) = self.outlined(senses) else {
             self.wireframe_style = None;
+            self.outline_due = false;
             return;
         };
         // The box is from the newest frame, the depth from an older one:
@@ -332,134 +237,82 @@ impl RedEye {
             ),
             _ => outlined.rect,
         };
-        let mask: Mask = dense::silhouettes(
-            &[(1, rect)],
-            relative,
-            senses.depth_image,
-            relative.width,
-            relative.height,
-        );
-        let depth_head = senses.depth_head.unwrap_or(senses.head);
-        self.dump_scene(senses, relative, rect, outlined, &mask);
-        // Range the object over its silhouette: its box's middle takes in
-        // the background beside a near object. The placement plane follows.
-        let ranged = senses.environment.and_then(|(environment, _)| {
-            environment::mask_depth(
-                environment,
-                camera,
-                &depth_head,
-                &mask,
-                1,
-                SILHOUETTE_SAMPLES,
-            )
-        });
-        if let Some((s, point)) = ranged {
-            let target = s.clamp(*PLACEMENT_RANGE.start(), *PLACEMENT_RANGE.end());
-            self.placement_distance += RANGE_SMOOTHING * (target - self.placement_distance);
-            let offset = [0, 1, 2].map(|i| point[i] - depth_head.position[i]);
-            let range = offset.iter().map(|v| v * v).sum::<f32>().sqrt();
-            let smoothed = match self.outlined_range {
-                Some((id, old)) if id == outlined.id => old + RANGE_SMOOTHING * (range - old),
-                _ => range,
-            };
-            self.outlined_range = Some((outlined.id, smoothed));
-        }
-        // A new depth frame gets a new fit to metres, smoothed into the last.
-        if senses.depth_changed
-            && let Some((environment, depth_head)) = senses.environment
-            && let Some(fit) = slices::calibrate(
-                environment,
-                camera,
-                depth_head,
-                relative,
-                FIT_GRID[0],
-                FIT_GRID[1],
-            )
-        {
-            self.fit = Some(match self.fit {
-                Some(old) => old.blend(&fit, FIT_SMOOTHING),
-                None => fit,
-            });
-        }
-        // The object's depth in metres: the whole-image fit, reined in by
-        // its size, at the distance the headset ranges it at (the
-        // placement plane follows it).
-        let smooth = dense::smooth_within(relative, &mask, SMOOTHING_RADIUS);
-        let fit = dense::masked_range(&mask, &smooth)
-            .zip(dense::masked_median(&mask, &smooth))
-            .map(|((low, high), median)| {
-                let span = (rect.max[0] - rect.min[0]) * camera.size[0] as f32 / camera.focal[0];
-                slices::object_fit(
-                    self.fit,
-                    low,
-                    high,
-                    median,
-                    self.placement_distance,
-                    span * self.placement_distance,
-                )
-            });
-        let flat = self.placement_distance;
-        let depth = |r: f32| match fit {
-            Some(fit) => fit.depth(r),
-            None => Some(flat),
-        };
-        // The grid is fixed to the object in the world when it is first
-        // outlined: at the point the headset ranged on its silhouette (or
-        // at the placement plane through its box's centre), across the
-        // view. It holds still as the head moves, rather than being
-        // measured afresh from the head at every depth frame.
-        let grid = match self.grid {
-            Some(grid) if grid.track == outlined.id => grid,
-            _ => {
-                let origin = ranged.map(|(_, point)| point).unwrap_or_else(|| {
-                    let centre = [
-                        0.5 * (rect.min[0] + rect.max[0]),
-                        0.5 * (rect.min[1] + rect.max[1]),
-                    ];
-                    let from = depth_head.apply(camera.position);
-                    let ray = projection::rotate(depth_head.orientation, camera.ray(centre));
-                    [0, 1, 2].map(|i| from[i] + self.placement_distance * ray[i])
-                });
-                GridLock {
-                    track: outlined.id,
-                    anchor: slices::Anchor::facing(&depth_head, origin),
-                    spacing: 0.0,
-                }
-            }
-        };
-        let fields = slices::fields(
-            camera,
-            &depth_head,
-            &smooth,
-            depth,
-            &grid.anchor,
+        // A touch of the dump flag logs this cut's scene.
+        let flag = Path::new(DATA_DIR).join(DUMP_SCENE_FILE);
+        let stamp = std::fs::metadata(&flag).and_then(|m| m.modified()).ok();
+        let dump = stamp.is_some() && stamp != self.dumped_scene;
+        let job = Arc::new(Job {
+            track: outlined.id,
+            label: outlined.label.name().to_owned(),
             rect,
-            relative.width,
-            relative.height,
-        );
-        self.sliced_depth = dense::masked_range(&mask, relative)
-            .and_then(|(near, far)| Some((depth(far)?, depth(near)?)));
-        let (Some((low, high)), Some((left, right))) = (
-            dense::masked_range(&mask, &fields.height),
-            dense::masked_range(&mask, &fields.side),
-        ) else {
+            relative: relative.clone(),
+            image: senses.depth_image.cloned(),
+            environment: senses.environment.cloned(),
+            camera: *camera,
+            head: senses.depth_head.unwrap_or(senses.head),
+            fit: self.fit,
+            refit: self.refit_due,
+            distance: self.placement_distance,
+            grid: self.grid,
+            dump,
+        });
+        if self.outline_worker.submit(&job) {
+            self.outline_due = false;
+            self.refit_due = false;
+            if dump {
+                self.dumped_scene = stamp;
+            }
+        }
+    }
+
+    /// Apply a finished cut: range the object and move the placement plane
+    /// to it, smooth in a fresh fit to metres, keep its grid, and upload
+    /// its mask and fields. A cut of an object no longer outlined is
+    /// dropped. The previous frame's GPU work is done, so the wireframe's
+    /// staging buffers are free.
+    fn apply_outline(&mut self, context: &gpu::Context, encoder: &mut gpu::CommandEncoder) {
+        let generation = self.outline_worker.generation();
+        if generation == self.outline_generation {
+            return;
+        }
+        self.outline_generation = generation;
+        let Some(Some(outline)) = self.outline_worker.latest() else {
             self.wireframe_style = None;
             return;
         };
-        self.wireframe
-            .upload_fields(context, encoder, &mask, &fields.height, Some(&fields.side));
-        self.wire_head = senses.depth_head;
-        // One spacing both ways, so the slices make a square grid; kept
-        // while the object's size calls for about as many slices.
-        let extent = (high - low).max(right - left);
-        let mut grid = grid;
-        if grid.spacing <= 0.0 || !SLICES_SPAN.contains(&(extent / grid.spacing)) {
-            grid.spacing = slices::spacing(extent);
+        if Some(outline.track) != self.wire_track {
+            return;
         }
-        self.grid = Some(grid);
+        if let Some((s, point)) = outline.ranged {
+            let target = s.clamp(*PLACEMENT_RANGE.start(), *PLACEMENT_RANGE.end());
+            self.placement_distance += RANGE_SMOOTHING * (target - self.placement_distance);
+            let offset = [0, 1, 2].map(|i| point[i] - outline.head.position[i]);
+            let range = offset.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let smoothed = match self.outlined_range {
+                Some((id, old)) if id == outline.track => old + RANGE_SMOOTHING * (range - old),
+                _ => range,
+            };
+            self.outlined_range = Some((outline.track, smoothed));
+        }
+        if let Some(refit) = outline.refit {
+            self.fit = Some(match self.fit {
+                Some(old) => old.blend(&refit, FIT_SMOOTHING),
+                None => refit,
+            });
+        }
+        self.grid = Some(outline.grid);
+        self.sliced_depth = outline.sliced_depth;
+        self.wireframe.upload_fields(
+            context,
+            encoder,
+            &outline.mask,
+            &outline.fields.height,
+            Some(&outline.fields.side),
+        );
+        self.wire_head = Some(outline.head);
         self.wireframe_style = Some(WireframeStyle {
-            spacing: grid.spacing,
-            cross_spacing: grid.spacing,
+            spacing: outline.grid.spacing,
+            cross_spacing: outline.grid.spacing,
             highlight: 1,
             ..WireframeStyle::default()
         });
@@ -505,6 +358,12 @@ impl Vision for RedEye {
             grid: None,
             outlined_range: None,
             dumped_scene: None,
+            outline_worker: Background::spawn("outline", || {
+                Ok(|job: &Arc<Job>| outline::cut(job).map(Arc::new))
+            }),
+            outline_due: false,
+            refit_due: false,
+            outline_generation: 0,
         }
     }
 
@@ -563,14 +422,19 @@ impl Vision for RedEye {
         if senses.tracks_changed || senses.environment_changed {
             self.update_ranges(senses);
         }
-        // The outline is cut from the depth, so it changes with the depth
-        // (twice a second) or with what is outlined; cutting it is too
-        // costly to repeat with every detection.
+        // The outline is cut from the depth, so it is cut again with the
+        // depth (twice a second) or for a new object, on its own thread.
         let outlined = self.outlined(senses).map(|t| t.id);
         if senses.depth_changed || outlined != self.wire_track {
+            self.outline_due = true;
+            self.refit_due |= senses.depth_changed;
+            if outlined.is_none() {
+                self.wireframe_style = None;
+            }
             self.wire_track = outlined;
-            self.update_wireframe(context, encoder, senses);
         }
+        self.request_outline(senses);
+        self.apply_outline(context, encoder);
 
         if self.last_target_poll.elapsed() >= TARGET_POLL {
             self.last_target_poll = Instant::now();

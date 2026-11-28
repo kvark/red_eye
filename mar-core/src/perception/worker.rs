@@ -132,24 +132,24 @@ impl Drop for Worker {
 /// as [`Worker`]: frames offered while it is busy are dropped, and the
 /// renderer reads the latest result whenever it likes. Depth runs on one,
 /// at its own pace, beside the detector.
-pub struct Background<T> {
-    tx: mpsc::Sender<Option<Frame>>,
+pub struct Background<T, I = Frame> {
+    tx: mpsc::Sender<Option<I>>,
     latest: Arc<Mutex<Option<T>>>,
     generation: Arc<AtomicU64>,
     ready: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
-impl<T: Clone + Send + 'static> Background<T> {
+impl<T: Clone + Send + 'static, I: Clone + Send + 'static> Background<T, I> {
     /// Start the job. `make` runs on the new thread and returns the function
-    /// each frame is given to; if it fails, the job logs why and never
-    /// becomes ready.
+    /// each input (a camera frame, by default) is given to; if it fails, the
+    /// job logs why and never becomes ready.
     pub fn spawn<F, J>(name: &str, make: F) -> Self
     where
         F: FnOnce() -> Result<J, String> + Send + 'static,
-        J: FnMut(&Frame) -> T + 'static,
+        J: FnMut(&I) -> T + 'static,
     {
-        let (tx, rx) = mpsc::channel::<Option<Frame>>();
+        let (tx, rx) = mpsc::channel::<Option<I>>();
         let latest = Arc::new(Mutex::new(None));
         let generation = Arc::new(AtomicU64::new(0));
         let ready = Arc::new(AtomicBool::new(false));
@@ -171,8 +171,8 @@ impl<T: Clone + Send + 'static> Background<T> {
                         }
                     };
                     ready.store(true, Ordering::Release);
-                    while let Ok(Some(frame)) = rx.recv() {
-                        let result = job(&frame);
+                    while let Ok(Some(input)) = rx.recv() {
+                        let result = job(&input);
                         if let Ok(mut slot) = latest.lock() {
                             *slot = Some(result);
                         }
@@ -191,9 +191,9 @@ impl<T: Clone + Send + 'static> Background<T> {
         }
     }
 
-    /// Offer a frame. Returns `false`, without copying it, if the job is
+    /// Offer an input. Returns `false`, without copying it, if the job is
     /// busy or never started.
-    pub fn submit(&self, frame: &Frame) -> bool {
+    pub fn submit(&self, input: &I) -> bool {
         if self
             .ready
             .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
@@ -201,7 +201,13 @@ impl<T: Clone + Send + 'static> Background<T> {
         {
             return false;
         }
-        self.tx.send(Some(frame.clone())).is_ok()
+        self.tx.send(Some(input.clone())).is_ok()
+    }
+
+    /// Whether the job would take an input now: worth checking before
+    /// assembling a costly one.
+    pub fn ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
     }
 
     /// The most recent result, if any.
@@ -215,7 +221,7 @@ impl<T: Clone + Send + 'static> Background<T> {
     }
 }
 
-impl<T> Drop for Background<T> {
+impl<T, I> Drop for Background<T, I> {
     fn drop(&mut self) {
         let _ = self.tx.send(None);
         if let Some(handle) = self.handle.take() {

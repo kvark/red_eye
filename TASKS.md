@@ -289,8 +289,15 @@ because the lines come from interpolated values.
 
 ## 9. Stereo HUD: object overlays at the object's depth
 
-**Status: idea.** Builds on depth (item 5), world-space targets (item 8)
-and, to pay off fully, compositor passthrough (item 1).
+**Status: the wireframe is done; boxes, labels and brackets are not.**
+The outlined object's surface is a mesh in the world (`slices::mesh`,
+`render::MeshPass`): every other depth pixel over its silhouette at its
+depth in metres, drawn for each eye from that eye's pose. It sits at the
+object's depth in both eyes and holds still in the world between depth
+frames. Its grid is lines of equal height above a world anchor and of
+equal distance along a level axis, worked out per fragment. A new cut
+fades in over the last in 0.3 s. Builds on depth (item 5), world-space
+targets (item 8) and compositor passthrough (item 1).
 
 Today one HUD canvas is composited identically into both eyes, so every
 mark sits at the same apparent depth, wherever the object it describes is.

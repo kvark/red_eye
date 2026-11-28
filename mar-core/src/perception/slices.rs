@@ -15,7 +15,7 @@
 //! models get right up to.
 
 use super::Rect;
-use super::dense::DepthMap;
+use super::dense::{DepthMap, Mask};
 use super::environment::EnvironmentDepth;
 use crate::projection::{CameraModel, Pose, Vec3, rotate};
 
@@ -225,6 +225,75 @@ pub fn fields(
     fields
 }
 
+/// An object's surface as a triangle list in the world, for
+/// `render::MeshPass`: each vertex `[x, y, z, coverage]`, coverage 1 where
+/// `mask` marks the object with `id`, 0 around it. A vertex every `stride`
+/// pixels of the mask over the object's bounds and a step beyond, so the
+/// outline (where coverage crosses one half) falls between them.
+///
+/// Positions come from each pixel's camera ray from a head at `head`, at
+/// its depth: `depth` of its relative depth in `relative` on the object,
+/// and `fill` metres around it, so the edge does not stretch back to the
+/// background behind.
+pub fn mesh(
+    camera: &CameraModel,
+    head: &Pose,
+    relative: &DepthMap,
+    depth: impl Fn(f32) -> Option<f32>,
+    fill: f32,
+    mask: &Mask,
+    id: u8,
+    stride: u32,
+) -> Vec<[f32; 4]> {
+    let (w, h) = (mask.width as i64, mask.height as i64);
+    let stride = stride.max(1) as i64;
+    // The object's bounds on the mask, a step wider.
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, -1, -1);
+    for (i, &m) in mask.ids.iter().enumerate() {
+        if m == id {
+            let (x, y) = (i as i64 % w, i as i64 / w);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    if x1 < 0 {
+        return Vec::new();
+    }
+    let (x0, y0) = ((x0 - stride).max(0), (y0 - stride).max(0));
+    let (x1, y1) = ((x1 + stride).min(w - 1), (y1 + stride).min(h - 1));
+    let columns = ((x1 - x0) / stride + 1) as usize;
+    let rows = ((y1 - y0) / stride + 1) as usize;
+    let origin = head.apply(camera.position);
+    let grid: Vec<[f32; 4]> = (0..rows)
+        .flat_map(|j| (0..columns).map(move |i| (i, j)))
+        .map(|(i, j)| {
+            let (x, y) = (x0 + i as i64 * stride, y0 + j as i64 * stride);
+            let uv = [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32];
+            let inside = mask.ids[(y * w + x) as usize] == id;
+            let s = if inside {
+                depth(relative.sample(uv[0], uv[1])).unwrap_or(fill)
+            } else {
+                fill
+            };
+            let direction = rotate(head.orientation, camera.ray(uv));
+            let p = [0, 1, 2].map(|k| origin[k] + s * direction[k]);
+            [p[0], p[1], p[2], if inside { 1.0 } else { 0.0 }]
+        })
+        .collect();
+    let mut triangles = Vec::new();
+    for j in 0..rows.saturating_sub(1) {
+        for i in 0..columns.saturating_sub(1) {
+            let corner = |di: usize, dj: usize| grid[(j + dj) * columns + i + di];
+            let quad = [corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1)];
+            // Only cells that touch the object: the rest draw nothing.
+            if quad.iter().all(|v| v[3] == 0.0) {
+                continue;
+            }
+            triangles.extend_from_slice(&[quad[0], quad[1], quad[2], quad[2], quad[1], quad[3]]);
+        }
+    }
+    triangles
+}
+
 /// How deep an object is, front to back, against how wide it is: a prior
 /// that keeps its slices' shape plausible when the fit to metres is off.
 pub const DEPTH_TO_WIDTH: f32 = 0.5;
@@ -424,6 +493,46 @@ mod tests {
         let reined = object_fit(Some(wild), 2.0, 3.0, 2.5, 1.0, 0.4);
         let prior = object_fit(None, 2.0, 3.0, 2.5, 1.0, 0.4);
         assert!((reined.scale - 4.0 * prior.scale).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_mesh_covers_the_object_at_its_depth() {
+        let head = Pose {
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            position: [0.0, 1.6, 0.0],
+        };
+        let relative = DepthMap::new(32, 24);
+        let mut mask = Mask::new(32, 24);
+        mask.paint(1, |u, v| (u - 0.5).powi(2) + (v - 0.5).powi(2) < 0.04);
+        let triangles = mesh(&camera(), &head, &relative, |_| Some(2.0), 2.0, &mask, 1, 2);
+        assert!(!triangles.is_empty() && triangles.len() % 3 == 0);
+        // Every vertex on the plane 2 m ahead, covered or just beside.
+        for v in &triangles {
+            assert!((v[2] + 2.0).abs() < 1e-4, "{v:?}");
+        }
+        let covered = triangles.iter().filter(|v| v[3] == 1.0).count();
+        assert!(
+            covered > triangles.len() / 3,
+            "{covered} of {}",
+            triangles.len()
+        );
+        // Nothing far from the disc: x and y within its reach.
+        for v in &triangles {
+            assert!(v[0].abs() < 1.2 && (v[1] - 1.6).abs() < 1.0, "{v:?}");
+        }
+        assert!(
+            mesh(
+                &camera(),
+                &head,
+                &relative,
+                |_| Some(2.0),
+                2.0,
+                &Mask::new(32, 24),
+                1,
+                2
+            )
+            .is_empty()
+        );
     }
 
     #[test]

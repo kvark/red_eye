@@ -17,7 +17,7 @@ use mar_core::perception::slices;
 use mar_core::perception::track::{FocusLock, Track, TrackId};
 use mar_core::perception::worker::Background;
 use mar_core::projection::{self, Pose};
-use mar_core::render::{BoxInstance, BoxPass, GradePass, WireframePass, WireframeStyle};
+use mar_core::render::{BoxInstance, BoxPass, GradePass, MeshPass, MeshStyle};
 use mar_core::voice::Command;
 use mar_shell::{CAPTURE_SIZE, Config, EyeView, Senses, Vision};
 
@@ -88,10 +88,8 @@ pub struct RedEye {
     grade: Grade,
     grade_pass: GradePass,
     box_pass: BoxPass,
-    wireframe: WireframePass,
-    /// The wireframe's style for the mask last uploaded; `None` until both
-    /// depth and something to outline exist.
-    wireframe_style: Option<WireframeStyle>,
+    /// The outlined object's surface and grid, in the world.
+    mesh: MeshPass,
     hud_canvas: Canvas,
     hud: Hud,
     /// Camera depth of the plane overlays are placed on, following the
@@ -121,7 +119,6 @@ pub struct RedEye {
     /// were taken: each is drawn from where it was seen, not where the
     /// head has carried the camera since.
     tracks_head: Option<Pose>,
-    wire_head: Option<Pose>,
     /// The track being outlined, and its grid.
     wire_track: Option<TrackId>,
     grid: Option<GridLock>,
@@ -221,7 +218,7 @@ impl RedEye {
             return;
         };
         let Some(outlined) = self.outlined(senses) else {
-            self.wireframe_style = None;
+            self.mesh.clear();
             self.outline_due = false;
             return;
         };
@@ -266,18 +263,18 @@ impl RedEye {
     }
 
     /// Apply a finished cut: range the object and move the placement plane
-    /// to it, smooth in a fresh fit to metres, keep its grid, and upload
-    /// its mask and fields. A cut of an object no longer outlined is
-    /// dropped. The previous frame's GPU work is done, so the wireframe's
-    /// staging buffers are free.
-    fn apply_outline(&mut self, context: &gpu::Context, encoder: &mut gpu::CommandEncoder) {
+    /// to it, smooth in a fresh fit to metres, keep its grid, and hand its
+    /// mesh to the mesh pass, which fades it in over the last. A cut of an
+    /// object no longer outlined is dropped. The previous frame's GPU work
+    /// is done, so the mesh pass's buffers are free.
+    fn apply_outline(&mut self, context: &gpu::Context) {
         let generation = self.outline_worker.generation();
         if generation == self.outline_generation {
             return;
         }
         self.outline_generation = generation;
         let Some(Some(outline)) = self.outline_worker.latest() else {
-            self.wireframe_style = None;
+            self.mesh.clear();
             return;
         };
         if Some(outline.track) != self.wire_track {
@@ -302,20 +299,13 @@ impl RedEye {
         }
         self.grid = Some(outline.grid);
         self.sliced_depth = outline.sliced_depth;
-        self.wireframe.upload_fields(
-            context,
-            encoder,
-            &outline.mask,
-            &outline.fields.height,
-            Some(&outline.fields.side),
-        );
-        self.wire_head = Some(outline.head);
-        self.wireframe_style = Some(WireframeStyle {
+        let style = MeshStyle {
+            anchor: outline.grid.anchor.origin,
+            right: outline.grid.anchor.right,
             spacing: outline.grid.spacing,
-            cross_spacing: outline.grid.spacing,
-            highlight: 1,
-            ..WireframeStyle::default()
-        });
+            ..MeshStyle::default()
+        };
+        self.mesh.upload(context, &outline.mesh, style, self.time);
     }
 }
 
@@ -334,8 +324,7 @@ impl Vision for RedEye {
             grade: Grade::passthrough(),
             grade_pass: GradePass::new(context, format, CAPTURE_SIZE),
             box_pass: BoxPass::new(context, format),
-            wireframe: WireframePass::new(context, format),
-            wireframe_style: None,
+            mesh: MeshPass::new(context, format),
             // The HUD canvas covers the camera image at its own resolution,
             // laid out at one pixel per point.
             hud_canvas: Canvas::new(context, CAPTURE_SIZE, 1.0, format),
@@ -353,7 +342,6 @@ impl Vision for RedEye {
             restyle: false,
             sliced_depth: None,
             tracks_head: None,
-            wire_head: None,
             wire_track: None,
             grid: None,
             outlined_range: None,
@@ -429,12 +417,12 @@ impl Vision for RedEye {
             self.outline_due = true;
             self.refit_due |= senses.depth_changed;
             if outlined.is_none() {
-                self.wireframe_style = None;
+                self.mesh.clear();
             }
             self.wire_track = outlined;
         }
         self.request_outline(senses);
-        self.apply_outline(context, encoder);
+        self.apply_outline(context);
 
         if self.last_target_poll.elapsed() >= TARGET_POLL {
             self.last_target_poll = Instant::now();
@@ -476,13 +464,12 @@ impl Vision for RedEye {
             self.grade_pass
                 .draw(pass, &grade, eye.placement, self.time, eye.linear_target);
         }
-        // Boxes and the outline where their frames saw their objects.
+        // Boxes where their frames saw their objects; the outlined object's
+        // mesh where it is in the world, from this eye.
         let boxes = eye.place(self.tracks_head.as_ref());
         self.box_pass.draw(pass, boxes, eye.extent, BOX_THICKNESS);
-        if let Some(ref style) = self.wireframe_style {
-            let outline = eye.place(self.wire_head.as_ref());
-            self.wireframe.draw(pass, outline, style, eye.linear_target);
-        }
+        self.mesh
+            .draw(pass, &eye.eye, eye.fov, self.time, eye.linear_target);
         // The HUD as of now: its panels hold still with the head, rather
         // than jumping with each detection. Its labels and brackets trail
         // their objects by a detection's latency.
@@ -513,7 +500,7 @@ impl Vision for RedEye {
     fn destroy(self, context: &gpu::Context) {
         self.grade_pass.destroy(context);
         self.box_pass.destroy(context);
-        self.wireframe.destroy(context);
+        self.mesh.destroy(context);
         self.hud_canvas.destroy(context);
     }
 }

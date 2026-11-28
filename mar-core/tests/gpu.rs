@@ -316,3 +316,122 @@ fn environment_depth_resamples_both_layers() {
     context.destroy_texture(texture);
     assert!(worst < 1e-6, "resampled depth deviates by {worst}");
 }
+
+/// An object's mesh, drawn for an eye in the world: both families of slices
+/// inside its outline, the outline itself, and nothing beyond it.
+#[test]
+#[ignore = "requires a working GPU context"]
+fn mesh_draws_a_world_grid_inside_its_outline() {
+    use mar_core::perception::dense::{DepthMap, Mask};
+    use mar_core::perception::slices;
+    use mar_core::projection::{CameraModel, Pose};
+    use mar_core::render::{MeshPass, MeshStyle, Overlay, Placement};
+
+    struct MeshOverlay<'a> {
+        pass: &'a mut MeshPass,
+        vertices: Vec<[f32; 4]>,
+        style: MeshStyle,
+    }
+    impl Overlay for MeshOverlay<'_> {
+        fn prepare(
+            &mut self,
+            context: &blade_graphics::Context,
+            _: &mut blade_graphics::CommandEncoder,
+        ) {
+            self.pass.upload(context, &self.vertices, self.style, 0.0);
+        }
+        fn draw(
+            &self,
+            pass: &mut blade_graphics::RenderCommandEncoder,
+            _: Placement,
+            linear_target: bool,
+        ) {
+            // An eye at the origin looking down -z, 90 degrees square, well
+            // after the fade.
+            let fov = [
+                -45f32.to_radians(),
+                45f32.to_radians(),
+                45f32.to_radians(),
+                -45f32.to_radians(),
+            ];
+            self.pass
+                .draw(pass, &Pose::IDENTITY, fov, 1.0, linear_target);
+        }
+        fn submitted(&mut self, _: &blade_graphics::SyncPoint) {}
+    }
+
+    let context = mar_core::init_context(None).expect("no GPU");
+    let (w, h) = (256u32, 256u32);
+    let frame = Frame::new(w, h, Eye::Left);
+    // A disc 2 m ahead, seen by a camera at the eye.
+    let camera = CameraModel {
+        focal: [64.0, 64.0],
+        principal: [64.0, 64.0],
+        size: [128, 128],
+        orientation: [1.0, 0.0, 0.0, 0.0],
+        position: [0.0; 3],
+    };
+    let inside = |u: f32, v: f32| (u - 0.5).powi(2) + (v - 0.5).powi(2) < 0.3f32.powi(2);
+    let mut mask = Mask::new(64, 64);
+    mask.paint(1, inside);
+    let relative = DepthMap::new(64, 64);
+    let vertices = slices::mesh(
+        &camera,
+        &Pose::IDENTITY,
+        &relative,
+        |_| Some(2.0),
+        2.0,
+        &mask,
+        1,
+        1,
+    );
+    let mut pass = MeshPass::new(&context, blade_graphics::TextureFormat::Rgba8Unorm);
+    let mut overlay = MeshOverlay {
+        pass: &mut pass,
+        vertices,
+        style: MeshStyle {
+            anchor: [0.0, 0.0, -2.0],
+            right: [1.0, 0.0, 0.0],
+            spacing: 0.25,
+            fill: 0.0,
+            ..MeshStyle::default()
+        },
+    };
+    let pixels = mar_core::render::render_offscreen(
+        &context,
+        &frame,
+        &Grade::t1(),
+        0.0,
+        &[],
+        &mut [&mut overlay],
+    );
+    pass.destroy(&context);
+
+    let at = |x: u32, y: u32| pixels[((y * w + x) * 4) as usize];
+    // The disc spans the middle 60% of the view (the eye and camera have
+    // the same 90 degree frustum); nothing lit beyond it.
+    let mut outside_lit = 0;
+    for y in 0..h {
+        for x in 0..w {
+            let (u, v) = ((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
+            if (u - 0.5).powi(2) + (v - 0.5).powi(2) > 0.33f32.powi(2) {
+                outside_lit += (at(x, y) > 30) as u32;
+            }
+        }
+    }
+    assert_eq!(outside_lit, 0, "the mesh draws beyond its outline");
+    // Vertical slices crossed along the middle row, horizontal ones along
+    // the middle column: a 0.25 m grid over a disc 2.4 m across at 2 m.
+    let crossings = |values: Vec<u8>| {
+        values
+            .windows(2)
+            .filter(|p| p[0] < 100 && p[1] >= 100)
+            .count()
+    };
+    // Off the middle: the middle row lies along the slice through the
+    // anchor's height.
+    let row = crossings((0..w).map(|x| at(x, h / 2 + 3)).collect());
+    let column = crossings((0..h).map(|y| at(w / 2 + 3, y)).collect());
+    assert!(row >= 6, "too few vertical slices: {row}");
+    assert!(column >= 6, "too few horizontal slices: {column}");
+}

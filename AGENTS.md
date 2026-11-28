@@ -51,7 +51,8 @@ is a crate implementing `mar_shell::Vision`, built into an APK of its own.
 | `mar-shell/src/lib.rs` | The `Vision` trait and the XR app: session and frames, passthrough, environment depth, the model threads, focus, rates |
 | `mar-shell/src/camera.rs` | The Camera2 passthrough camera and its calibration |
 | `mar-shell/src/microphone.rs`, `listen.rs` | AAudio microphone, and the voice thread |
-| `red-eye/src/app.rs` | RedEye as a `Vision`: grade, boxes, the outlined object's contours, ranges, targeting by voice |
+| `red-eye/src/app.rs` | RedEye as a `Vision`: grade, boxes, the outlined object's mesh, ranges, targeting by voice |
+| `red-eye/src/outline.rs` | Cutting the outlined object out of a depth frame on a worker: silhouette, range, fit to metres, world mesh and its grid |
 | `red-eye/src/hud/` | RedEye's HUD: mechanics as time-driven state, named target and its match, the T2-style panels |
 | `red-eye/examples/hud.rs` | Detector, tracker, a named target and the HUD over a photo, to PNGs |
 | `tools/` | Python host tooling: model fetch and preparation, references |

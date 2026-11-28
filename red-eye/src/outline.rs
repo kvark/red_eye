@@ -1,15 +1,16 @@
 //! Cutting the outlined object out of a depth frame, on a thread of its own.
 //!
 //! The cut (a watershed over the depth and the image, ranging over the
-//! silhouette, the fit to metres, the slices' fields) takes about 16 ms on a
-//! Quest 3S: a dropped frame each time on the display thread. Here it is a
-//! pure function of a [`Job`], which the app hands to a background worker
-//! with the depth frame's data, and whose [`Outline`] it applies when done.
+//! silhouette, the fit to metres, a mesh of the object's surface in the
+//! world) takes about 16 ms on a Quest 3S: a dropped frame each time on the
+//! display thread. Here it is a pure function of a [`Job`], which the app
+//! hands to a background worker with the depth frame's data, and whose
+//! [`Outline`] it applies when done.
 
 use mar_core::perception::Rect;
 use mar_core::perception::dense::{self, DepthMap, Mask};
 use mar_core::perception::environment::{self, EnvironmentDepth};
-use mar_core::perception::slices::{self, Anchor, Fields, InverseFit};
+use mar_core::perception::slices::{self, Anchor, InverseFit};
 use mar_core::perception::track::TrackId;
 use mar_core::projection::{self, CameraModel, Pose, Vec3};
 
@@ -25,6 +26,10 @@ const SMOOTHING_RADIUS: u32 = 2;
 /// fixed spacing holds the grid still, but an object that has grown or
 /// shrunk far enough (walked up to, walked away from) needs a new one.
 const SLICES_SPAN: std::ops::RangeInclusive<f32> = 6.0..=24.0;
+
+/// Mask pixels between the mesh's vertices: every other one is plenty at
+/// the depth's resolution, and keeps the mesh to a few thousand triangles.
+const MESH_STRIDE: u32 = 2;
 
 /// The grid of headset depth samples a fit of the whole image to metres is
 /// made over.
@@ -70,8 +75,9 @@ pub struct Job {
 #[derive(Debug)]
 pub struct Outline {
     pub track: TrackId,
-    pub mask: Mask,
-    pub fields: Fields,
+    /// Its surface in the world, as `render::MeshPass` draws it: a triangle
+    /// list of positions with coverage, 1 on the object.
+    pub mesh: Vec<[f32; 4]>,
     /// Its camera depth and nearest point, ranged over the silhouette.
     pub ranged: Option<(f32, Vec3)>,
     /// A fresh whole-image fit, when one was asked for and succeeded.
@@ -79,13 +85,13 @@ pub struct Outline {
     /// The depth span the slices took it to cover, for the log.
     pub sliced_depth: Option<(f32, f32)>,
     pub grid: GridLock,
-    /// The head's pose the outline is drawn from.
+    /// The head's pose when the depth was taken.
     pub head: Pose,
 }
 
 /// Cut `job`'s object out: its silhouette, by a watershed over the depth
-/// and the image; its range over that; and the fields its slices are lines
-/// of, on a grid fixed to it in the world. `None` without a silhouette.
+/// and the image; its range over that; and its surface as a mesh in the
+/// world, with a grid fixed to it there. `None` without a silhouette.
 pub fn cut(job: &Job) -> Option<Outline> {
     let (relative, camera, head, rect) = (&job.relative, &job.camera, &job.head, job.rect);
     let mask = dense::silhouettes(
@@ -150,20 +156,35 @@ pub fn cut(job: &Job) -> Option<Outline> {
             }
         }
     };
-    let fields = slices::fields(
-        camera,
-        head,
-        &smooth,
-        depth,
-        &grid.anchor,
-        rect,
-        relative.width,
-        relative.height,
-    );
-    let (low, high) = dense::masked_range(&mask, &fields.height)?;
-    let (left, right) = dense::masked_range(&mask, &fields.side)?;
+    // Around the object, the mesh sits at its middle depth, so its edge
+    // does not stretch back to the background.
+    let fill = fit
+        .zip(dense::masked_median(&mask, &smooth))
+        .and_then(|(fit, median)| fit.depth(median))
+        .unwrap_or(distance);
+    let mesh = slices::mesh(camera, head, &smooth, depth, fill, &mask, 1, MESH_STRIDE);
     // One spacing both ways, so the slices make a square grid; kept while
     // the object's size calls for about as many slices.
+    let covered = mesh.iter().filter(|v| v[3] == 1.0);
+    let offsets = covered.map(|v| {
+        let d = [0, 1, 2].map(|k| v[k] - grid.anchor.origin[k]);
+        (
+            d[1],
+            d[0] * grid.anchor.right[0] + d[2] * grid.anchor.right[2],
+        )
+    });
+    let (low, high, left, right) = offsets.fold(
+        (
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ),
+        |(lo, hi, le, ri), (y, x)| (lo.min(y), hi.max(y), le.min(x), ri.max(x)),
+    );
+    if !low.is_finite() {
+        return None;
+    }
     let extent = (high - low).max(right - left);
     if grid.spacing <= 0.0 || !SLICES_SPAN.contains(&(extent / grid.spacing)) {
         grid.spacing = slices::spacing(extent);
@@ -172,8 +193,7 @@ pub fn cut(job: &Job) -> Option<Outline> {
         .and_then(|(near, far)| Some((depth(far)?, depth(near)?)));
     Some(Outline {
         track: job.track,
-        mask,
-        fields,
+        mesh,
         ranged,
         refit,
         sliced_depth,
@@ -271,10 +291,17 @@ mod tests {
         };
         let outline = cut(&job).expect("an outline");
         assert_eq!(outline.track, 7);
-        let marked = outline.mask.ids.iter().filter(|&&id| id == 1).count();
-        // The dome is a disc of radius 0.2: about 0.126 of the image.
-        let share = marked as f32 / outline.mask.ids.len() as f32;
-        assert!((share - 0.126).abs() < 0.03, "{share}");
+        // The dome is a disc of radius 0.2 of the image, 0.2 m across at
+        // 1 m: its mesh's covered vertices span about that.
+        let xs: Vec<f32> = outline
+            .mesh
+            .iter()
+            .filter(|v| v[3] == 1.0)
+            .map(|v| v[0])
+            .collect();
+        let span = xs.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b))
+            - xs.iter().fold(f32::INFINITY, |a, &b| a.min(b));
+        assert!((span - 0.5).abs() < 0.15, "{span}");
         assert!(outline.grid.spacing > 0.0);
         // The same object keeps its grid's anchor on the next cut.
         let again = cut(&Job {

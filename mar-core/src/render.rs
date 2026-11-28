@@ -536,6 +536,229 @@ impl WireframePass {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MeshParams {
+    view: [[f32; 4]; 3],
+    fov: [f32; 4],
+    anchor: [f32; 4],
+    right: [f32; 4],
+    color: [f32; 4],
+    style: [f32; 4],
+}
+
+#[derive(blade_macros::ShaderData)]
+struct MeshData {
+    params: MeshParams,
+    vertices: gpu::BufferPiece,
+}
+
+/// How an object's mesh is drawn: its grid, fixed in the world, and its
+/// look.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshStyle {
+    /// Display-referred colour and overall opacity.
+    pub color: [f32; 4],
+    /// The grid's anchor and level axis in the world, and its spacing in
+    /// metres.
+    pub anchor: [f32; 3],
+    pub right: [f32; 3],
+    pub spacing: f32,
+    /// Line width in target pixels.
+    pub line_px: f32,
+    /// Alpha of the fill over the object.
+    pub fill: f32,
+}
+
+impl Default for MeshStyle {
+    fn default() -> Self {
+        Self {
+            color: [1.0, 1.0, 1.0, 0.85],
+            anchor: [0.0; 3],
+            right: [1.0, 0.0, 0.0],
+            spacing: 0.1,
+            line_px: 1.5,
+            fill: 0.06,
+        }
+    }
+}
+
+/// One uploaded mesh.
+struct MeshSlot {
+    buffer: gpu::Buffer,
+    /// Vertices the buffer holds room for, and holds.
+    capacity: usize,
+    count: u32,
+    style: MeshStyle,
+}
+
+/// An object's outline and slices as a mesh in the world
+/// (`shaders/outline_mesh.wgsl`), drawn for each eye from its own pose: it
+/// holds still in the world as the head moves, and is right in stereo. A
+/// new mesh fades in over the one before it, so a fresh cut does not jump.
+pub struct MeshPass {
+    pipeline: gpu::RenderPipeline,
+    slots: [MeshSlot; 2],
+    /// The slot holding the newest mesh, and when it arrived.
+    current: usize,
+    arrived: f32,
+}
+
+impl MeshPass {
+    /// Seconds a new mesh takes to fade in over the last.
+    pub const FADE: f32 = 0.3;
+
+    pub fn new(context: &gpu::Context, color_format: gpu::TextureFormat) -> Self {
+        let shader = context.create_shader(gpu::ShaderDesc {
+            source: include_str!("shaders/outline_mesh.wgsl"),
+            naga_module: None,
+        });
+        let layout = <MeshData as gpu::ShaderData>::layout();
+        let pipeline = context.create_render_pipeline(gpu::RenderPipelineDesc {
+            name: "outline-mesh",
+            data_layouts: &[&layout],
+            vertex: shader.at("vs_main"),
+            vertex_fetches: &[],
+            primitive: gpu::PrimitiveState::default(),
+            depth_stencil: None,
+            fragment: Some(shader.at("fs_main")),
+            color_targets: &[gpu::ColorTargetState {
+                format: color_format,
+                blend: Some(gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: gpu::ColorWrites::ALL,
+            }],
+            multisample_state: gpu::MultisampleState::default(),
+        });
+        let slot = || MeshSlot {
+            buffer: Self::create_buffer(context, 1),
+            capacity: 1,
+            count: 0,
+            style: MeshStyle::default(),
+        };
+        Self {
+            pipeline,
+            slots: [slot(), slot()],
+            current: 0,
+            arrived: f32::NEG_INFINITY,
+        }
+    }
+
+    fn create_buffer(context: &gpu::Context, vertices: usize) -> gpu::Buffer {
+        context.create_buffer(gpu::BufferDesc {
+            name: "outline-mesh",
+            size: (vertices * std::mem::size_of::<[f32; 4]>()) as u64,
+            memory: gpu::Memory::Shared,
+        })
+    }
+
+    /// Take a new mesh, a triangle list of world positions with coverage
+    /// (1 on the object), at `now` seconds; the last one fades out under
+    /// it. Call once the previous submission that read the buffers is
+    /// done.
+    pub fn upload(
+        &mut self,
+        context: &gpu::Context,
+        vertices: &[[f32; 4]],
+        style: MeshStyle,
+        now: f32,
+    ) {
+        let next = 1 - self.current;
+        let slot = &mut self.slots[next];
+        if vertices.len() > slot.capacity {
+            context.destroy_buffer(slot.buffer);
+            slot.capacity = vertices.len().next_power_of_two();
+            slot.buffer = Self::create_buffer(context, slot.capacity);
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(vertices);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot.buffer.data(), bytes.len());
+        }
+        context.sync_buffer(
+            slot.buffer.into(),
+            bytes.len().max(1) as u64,
+            gpu::BufferTarget::Data,
+        );
+        slot.count = vertices.len() as u32;
+        slot.style = style;
+        self.current = next;
+        self.arrived = now;
+    }
+
+    /// Draw nothing more until the next upload.
+    pub fn clear(&mut self) {
+        for slot in &mut self.slots {
+            slot.count = 0;
+        }
+    }
+
+    /// Draw for an eye at `eye` (in the space the mesh is in) with the
+    /// frustum `fov` (`[left, right, up, down]` angles in radians), at `now`
+    /// seconds.
+    pub fn draw(
+        &self,
+        pass: &mut gpu::RenderCommandEncoder,
+        eye: &crate::projection::Pose,
+        fov: [f32; 4],
+        now: f32,
+        linear_target: bool,
+    ) {
+        // World to eye: the eye's axes as rows, and its position.
+        let columns = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            .map(|axis| crate::projection::rotate(eye.orientation, axis));
+        let view = columns.map(|c| {
+            let t = -(c[0] * eye.position[0] + c[1] * eye.position[1] + c[2] * eye.position[2]);
+            [c[0], c[1], c[2], t]
+        });
+        let fade = ((now - self.arrived) / Self::FADE).clamp(0.0, 1.0);
+        let previous = 1 - self.current;
+        for (slot, alpha) in [(previous, 1.0 - fade), (self.current, fade)] {
+            let slot = &self.slots[slot];
+            if slot.count == 0 || alpha <= 0.0 {
+                continue;
+            }
+            let style = &slot.style;
+            let mut pc = pass.with(&self.pipeline);
+            pc.bind(
+                0,
+                &MeshData {
+                    params: MeshParams {
+                        view,
+                        fov: fov.map(f32::tan),
+                        anchor: [
+                            style.anchor[0],
+                            style.anchor[1],
+                            style.anchor[2],
+                            style.spacing,
+                        ],
+                        right: [
+                            style.right[0],
+                            style.right[1],
+                            style.right[2],
+                            style.line_px,
+                        ],
+                        color: style.color,
+                        style: [
+                            style.fill,
+                            if linear_target { 1.0 } else { 0.0 },
+                            alpha,
+                            0.0,
+                        ],
+                    },
+                    vertices: slot.buffer.into(),
+                },
+            );
+            pc.draw(0, slot.count, 0, 1);
+        }
+    }
+
+    pub fn destroy(mut self, context: &gpu::Context) {
+        context.destroy_render_pipeline(&mut self.pipeline);
+        for slot in &self.slots {
+            context.destroy_buffer(slot.buffer);
+        }
+    }
+}
+
 /// One box outline: `rect` is `[min x, min y, max x, max y]` in normalised
 /// image coordinates (y down), as perception reports them.
 #[repr(C)]

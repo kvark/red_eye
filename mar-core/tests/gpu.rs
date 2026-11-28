@@ -150,6 +150,7 @@ fn wireframe_draws_contours_inside_the_mask() {
         pass: &mut pass,
         mask: &mask,
         depth: &depth,
+        cross: None,
         style: WireframeStyle {
             spacing: 0.02,
             ..Default::default()

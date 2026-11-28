@@ -12,7 +12,7 @@ use log::warn;
 use mar_core::grade::Grade;
 use mar_core::hud::canvas::Canvas;
 use mar_core::perception::Label;
-use mar_core::perception::dense::{self, Mask};
+use mar_core::perception::dense::{self, DepthMap, Mask};
 use mar_core::perception::environment;
 use mar_core::perception::slices;
 use mar_core::perception::track::{FocusLock, Track};
@@ -39,14 +39,19 @@ const PLACEMENT_RANGE: std::ops::RangeInclusive<f32> = 0.3..=6.0;
 /// noisy at object edges, and a plane that jumps shakes every overlay.
 const RANGE_SMOOTHING: f32 = 0.3;
 
-/// Resolution of the silhouette mask the wireframe outlines, and of the
-/// height field it slices.
-const MASK_SIZE: [u32; 2] = [320, 240];
-
 /// The grid of headset depth samples the slices' metric depth is fitted
 /// to, over the whole camera image, and how far each new fit moves the one
 /// in use.
 const FIT_GRID: [u32; 2] = [16, 12];
+
+/// Headset depth samples over the outlined object's silhouette, which
+/// range it and set the placement plane.
+const SILHOUETTE_SAMPLES: usize = 64;
+
+/// With this file in the data directory, touching it logs the scene the
+/// outline was cut from: the depth, the camera image, the box and the
+/// mask, for `mar-core/examples/silhouette.rs` to replay on the host.
+const DUMP_SCENE_FILE: &str = "dump_scene";
 const FIT_SMOOTHING: f32 = 0.5;
 
 /// How often the camera's brightness is checked for exposure, how much of
@@ -126,6 +131,15 @@ pub struct RedEye {
     /// head has carried the camera since.
     tracks_head: Option<Pose>,
     wire_head: Option<Pose>,
+    /// The track the outline was last cut for. The mask is cut at the
+    /// depth's own resolution: finer than the depth adds nothing, and the
+    /// wireframe smooths its edge.
+    wire_track: Option<mar_core::perception::track::TrackId>,
+    /// The outlined object's range over its silhouette, which the HUD
+    /// shows for it rather than its box's.
+    outlined_range: Option<(mar_core::perception::track::TrackId, f32)>,
+    /// When the scene was last dumped: the dump flag's modification time.
+    dumped_scene: Option<std::time::SystemTime>,
 }
 
 impl RedEye {
@@ -174,16 +188,13 @@ impl RedEye {
             return;
         };
         let mut ranges = HashMap::new();
-        let mut placement = None;
         let outlined = self.outlined(senses).map(|t| t.id);
         for t in senses
             .tracks
             .iter()
             .filter(|t| t.is_confirmed(CONFIRM_HITS))
         {
-            let Some((camera_depth, point)) =
-                environment::object_depth(depth, camera, head, t.rect)
-            else {
+            let Some((_, point)) = environment::object_depth(depth, camera, head, t.rect) else {
                 continue;
             };
             let offset = [0, 1, 2].map(|i| point[i] - head.position[i]);
@@ -193,15 +204,82 @@ impl RedEye {
                 None => range,
             };
             ranges.insert(t.id, smoothed);
-            if Some(t.id) == outlined {
-                placement = Some(camera_depth);
-            }
+        }
+        // The outlined object's own range, over its silhouette.
+        if let Some((id, range)) = self.outlined_range
+            && Some(id) == outlined
+        {
+            ranges.insert(id, range);
         }
         self.hud.ranges = ranges;
-        if let Some(target) = placement {
-            let target = target.clamp(*PLACEMENT_RANGE.start(), *PLACEMENT_RANGE.end());
-            self.placement_distance += RANGE_SMOOTHING * (target - self.placement_distance);
+    }
+
+    /// Log the scene the outline is cut from, once each time the dump
+    /// flag is touched: the depth (16-bit hex, scaled to its range), the
+    /// camera image it was made from (8-bit hex), the box as detected and
+    /// as carried into the depth's frame, and the mask (one digit a pixel).
+    fn dump_scene(
+        &mut self,
+        senses: &Senses,
+        relative: &DepthMap,
+        rect: mar_core::perception::Rect,
+        outlined: &Track,
+        mask: &Mask,
+    ) {
+        let flag = Path::new(DATA_DIR).join(DUMP_SCENE_FILE);
+        let Ok(stamp) = std::fs::metadata(&flag).and_then(|m| m.modified()) else {
+            return;
+        };
+        if self.dumped_scene == Some(stamp) {
+            return;
         }
+        self.dumped_scene = Some(stamp);
+        let (lo, hi) = relative
+            .values
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| {
+                (lo.min(v), hi.max(v))
+            });
+        let r = |r: mar_core::perception::Rect| {
+            format!("{} {} {} {}", r.min[0], r.min[1], r.max[0], r.max[1])
+        };
+        log::info!(
+            "scenedump begin depth {} {} {lo} {hi} mask {} {} rect {} box {} label {}",
+            relative.width,
+            relative.height,
+            mask.width,
+            mask.height,
+            r(rect),
+            r(outlined.rect),
+            outlined.label.name().replace(' ', "_"),
+        );
+        let w = relative.width as usize;
+        for (y, row) in relative.values.chunks(w).enumerate() {
+            let hex: String = row
+                .iter()
+                .map(|&v| {
+                    format!(
+                        "{:04x}",
+                        (((v - lo) / (hi - lo).max(1e-9)) * 65535.0) as u16
+                    )
+                })
+                .collect();
+            log::info!("scenedump depth {y} {hex}");
+        }
+        if let Some(image) = senses.depth_image {
+            for (y, row) in image.values.chunks(image.width as usize).enumerate() {
+                let hex: String = row
+                    .iter()
+                    .map(|&v| format!("{:02x}", (v.clamp(0.0, 1.0) * 255.0) as u8))
+                    .collect();
+                log::info!("scenedump image {y} {hex}");
+            }
+        }
+        for (y, row) in mask.ids.chunks(mask.width as usize).enumerate() {
+            let digits: String = row.iter().map(|&id| char::from(b'0' + id.min(9))).collect();
+            log::info!("scenedump mask {y} {digits}");
+        }
+        log::info!("scenedump end");
     }
 
     /// Trace one object: the matched target when there is one, else the
@@ -235,8 +313,37 @@ impl RedEye {
             ),
             _ => outlined.rect,
         };
-        let mask: Mask = dense::silhouettes(&[(1, rect)], relative, MASK_SIZE[0], MASK_SIZE[1]);
+        let mask: Mask = dense::silhouettes(
+            &[(1, rect)],
+            relative,
+            senses.depth_image,
+            relative.width,
+            relative.height,
+        );
         let depth_head = senses.depth_head.unwrap_or(senses.head);
+        self.dump_scene(senses, relative, rect, outlined, &mask);
+        // Range the object over its silhouette: its box's middle takes in
+        // the background beside a near object. The placement plane follows.
+        if let Some((environment, _)) = senses.environment
+            && let Some((s, point)) = environment::mask_depth(
+                environment,
+                camera,
+                &depth_head,
+                &mask,
+                1,
+                SILHOUETTE_SAMPLES,
+            )
+        {
+            let target = s.clamp(*PLACEMENT_RANGE.start(), *PLACEMENT_RANGE.end());
+            self.placement_distance += RANGE_SMOOTHING * (target - self.placement_distance);
+            let offset = [0, 1, 2].map(|i| point[i] - depth_head.position[i]);
+            let range = offset.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let smoothed = match self.outlined_range {
+                Some((id, old)) if id == outlined.id => old + RANGE_SMOOTHING * (range - old),
+                _ => range,
+            };
+            self.outlined_range = Some((outlined.id, smoothed));
+        }
         // A new depth frame gets a new fit to metres, smoothed into the last.
         if senses.depth_changed
             && let Some((environment, depth_head)) = senses.environment
@@ -273,26 +380,34 @@ impl RedEye {
             Some(fit) => fit.depth(r),
             None => Some(flat),
         };
-        let heights = slices::heights(
+        let fields = slices::fields(
             camera,
             &depth_head,
             relative,
             depth,
             rect,
-            MASK_SIZE[0],
-            MASK_SIZE[1],
+            relative.width,
+            relative.height,
         );
         self.sliced_depth = dense::masked_range(&mask, relative)
             .and_then(|(near, far)| Some((depth(far)?, depth(near)?)));
-        let Some((lo, hi)) = dense::masked_range(&mask, &heights) else {
+        let (Some((low, high)), Some((left, right))) = (
+            dense::masked_range(&mask, &fields.height),
+            dense::masked_range(&mask, &fields.side),
+        ) else {
             self.wireframe_style = None;
             return;
         };
-        self.wireframe.upload(context, encoder, &mask, &heights);
+        self.wireframe
+            .upload_fields(context, encoder, &mask, &fields.height, Some(&fields.side));
         self.wire_head = senses.depth_head;
+        // One spacing both ways, so the slices make a square grid.
+        let spacing = slices::spacing((high - low).max(right - left));
         self.wireframe_style = Some(WireframeStyle {
-            spacing: slices::spacing(hi - lo),
-            // The slices rise slowly through the object, as a scan would.
+            spacing,
+            cross_spacing: spacing,
+            // The horizontal slices rise slowly through the object, as a
+            // scan would; the vertical ones hold still.
             phase: -(senses.time * 0.15).fract(),
             highlight: 1,
             ..WireframeStyle::default()
@@ -335,6 +450,9 @@ impl Vision for RedEye {
             sliced_depth: None,
             tracks_head: None,
             wire_head: None,
+            wire_track: None,
+            outlined_range: None,
+            dumped_scene: None,
         }
     }
 
@@ -393,7 +511,12 @@ impl Vision for RedEye {
         if senses.tracks_changed || senses.environment_changed {
             self.update_ranges(senses);
         }
-        if senses.tracks_changed || senses.depth_changed {
+        // The outline is cut from the depth, so it changes with the depth
+        // (twice a second) or with what is outlined; cutting it is too
+        // costly to repeat with every detection.
+        let outlined = self.outlined(senses).map(|t| t.id);
+        if senses.depth_changed || outlined != self.wire_track {
+            self.wire_track = outlined;
             self.update_wireframe(context, encoder, senses);
         }
 

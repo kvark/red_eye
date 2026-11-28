@@ -269,6 +269,9 @@ pub struct Senses<'a> {
     /// The head's pose when the depth's frame was taken: half a second
     /// old or more, so placing from it matters most.
     pub depth_head: Option<Pose>,
+    /// The camera image the depth was made from, as luminance `0..=1` at
+    /// the depth's resolution: to read the two side by side.
+    pub depth_image: Option<&'a DepthMap>,
     /// The headset's metric depth with the head pose it goes with, and
     /// whether it changed this frame.
     pub environment: Option<&'a (EnvironmentDepth, Pose)>,
@@ -401,7 +404,11 @@ fn spawn_detector(dir: &Path, context: &Arc<gpu::Context>) -> Option<Worker> {
 }
 
 /// The depth model on a thread of its own, if it was pushed to the device.
-fn spawn_depth(dir: &Path, context: &Arc<gpu::Context>) -> Option<Background<(DepthMap, i64)>> {
+/// What the depth worker publishes: the depth, the camera image it was
+/// made from at its resolution, and that frame's timestamp.
+type DepthResult = (DepthMap, DepthMap, i64);
+
+fn spawn_depth(dir: &Path, context: &Arc<gpu::Context>) -> Option<Background<DepthResult>> {
     let path = dir.join("depth_small.onnx");
     if !path.exists() {
         warn!("no depth model at {}; no monocular depth", path.display());
@@ -415,7 +422,11 @@ fn spawn_depth(dir: &Path, context: &Arc<gpu::Context>) -> Option<Background<(De
             "depth ready: Depth Anything V2 Small at {}x{}",
             DEPTH_SIZE[0], DEPTH_SIZE[1]
         );
-        Ok(move |frame: &Frame| (model.run_frame(frame), frame.timestamp_ns))
+        Ok(move |frame: &Frame| {
+            let depth = model.run_frame(frame);
+            let image = mar_core::perception::dense::luma_map(frame, depth.width, depth.height);
+            (depth, image, frame.timestamp_ns)
+        })
     }))
 }
 
@@ -616,8 +627,9 @@ struct Shell<V> {
     shown_generation: u64,
     tracks: Vec<Track>,
     detections: u64,
-    depth: Option<Background<(DepthMap, i64)>>,
+    depth: Option<Background<DepthResult>>,
     depth_map: Option<DepthMap>,
+    depth_image: Option<DepthMap>,
     depth_head: Option<Pose>,
     tracks_head: Option<Pose>,
     /// The head's `VIEW` space, located at camera frames' capture times.
@@ -694,6 +706,7 @@ impl<V: Vision> Shell<V> {
             detections: 0,
             depth: spawn_depth(&data_dir, context),
             depth_map: None,
+            depth_image: None,
             depth_head: None,
             tracks_head: None,
             view_space: context.xr_create_reference_space(xr::ReferenceSpaceType::VIEW),
@@ -928,11 +941,12 @@ impl<V: Vision> Shell<V> {
         let mut depth_changed = false;
         if let Some(depth) = &self.depth
             && depth.generation() != self.depth_generation
-            && let Some((map, timestamp)) = depth.latest()
+            && let Some((map, image, timestamp)) = depth.latest()
         {
             self.depth_generation = depth.generation();
             self.depths += 1;
             self.depth_map = Some(map);
+            self.depth_image = Some(image);
             self.depth_head = captured(&self.captures, timestamp);
             depth_changed = true;
         }
@@ -957,6 +971,7 @@ impl<V: Vision> Shell<V> {
             depth: self.depth_map.as_ref(),
             depth_changed,
             depth_head: self.depth_head,
+            depth_image: self.depth_image.as_ref(),
             environment: self.environment_depth.as_ref(),
             environment_changed,
             heard,

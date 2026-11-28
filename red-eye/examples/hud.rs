@@ -20,10 +20,10 @@ use mar_core::perception::dense::{DepthMap, Mask};
 use mar_core::perception::slices::{self, InverseFit};
 use mar_core::projection::{CameraModel, Pose};
 
-/// Heights in the world over the photo, for slicing: a level camera at
-/// 1.6 m with a 70° horizontal view, and relative depth scaled so the
-/// masked objects' median sits 3 m away.
-fn heights(frame: &mar_core::frame::Frame, mask: &Mask, relative: &DepthMap) -> DepthMap {
+/// The slices' fields over the photo: a level camera at 1.6 m with a 70°
+/// horizontal view, and relative depth scaled so the masked objects'
+/// median sits 3 m away.
+fn grid(frame: &mar_core::frame::Frame, mask: &Mask, relative: &DepthMap) -> slices::Fields {
     let [w, h] = [frame.width as f32, frame.height as f32];
     let focal = 0.5 * w / 35f32.to_radians().tan();
     let camera = CameraModel {
@@ -59,7 +59,7 @@ fn heights(frame: &mar_core::frame::Frame, mask: &Mask, relative: &DepthMap) -> 
         offset: 0.0,
     };
     let everywhere = mar_core::perception::Rect::new(0.0, 0.0, 1.0, 1.0);
-    slices::heights(
+    slices::fields(
         &camera,
         &head,
         relative,
@@ -166,17 +166,22 @@ fn main() {
             .map(|(i, t)| (i as u8 + 1, t.rect))
             .collect();
         let silhouettes = depth.as_ref().map(|depth| {
-            let mask = dense::silhouettes(&boxes, depth, 320, 240);
-            (heights(&frame, &mask, depth), mask)
+            let image = dense::luma_map(&frame, depth.width, depth.height);
+            let mask = dense::silhouettes(&boxes, depth, Some(&image), 320, 240);
+            (grid(&frame, &mask, depth), mask)
         });
-        let mut wire = silhouettes.as_ref().and_then(|(heights, mask)| {
-            let (lo, hi) = dense::masked_range(mask, heights)?;
+        let mut wire = silhouettes.as_ref().and_then(|(fields, mask)| {
+            let (low, high) = dense::masked_range(mask, &fields.height)?;
+            let (left, right) = dense::masked_range(mask, &fields.side)?;
+            let spacing = slices::spacing((high - low).max(right - left));
             Some(WireframeOverlay {
                 pass: &mut wireframe,
                 mask,
-                depth: heights,
+                depth: &fields.height,
+                cross: Some(&fields.side),
                 style: WireframeStyle {
-                    spacing: slices::spacing(hi - lo),
+                    spacing,
+                    cross_spacing: spacing,
                     highlight: if matched.is_some() { 1 } else { 0 },
                     dim: 1.0,
                     ..WireframeStyle::default()

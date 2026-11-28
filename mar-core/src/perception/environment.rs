@@ -232,6 +232,44 @@ pub fn agreement(
     Some(ab / (aa * bb).sqrt().max(f32::EPSILON))
 }
 
+/// How far an object is, from the pixels of its silhouette: like
+/// [`object_depth`], but over `mask`'s pixels marked `id` (sampling about
+/// `samples` of them) rather than the middle of a box, which for a near
+/// object takes in the background beside it.
+pub fn mask_depth(
+    depth: &EnvironmentDepth,
+    camera: &CameraModel,
+    head: &Pose,
+    mask: &super::dense::Mask,
+    id: u8,
+    samples: usize,
+) -> Option<(f32, Vec3)> {
+    let inside: Vec<usize> = (0..mask.ids.len()).filter(|&i| mask.ids[i] == id).collect();
+    let step = (inside.len() / samples.max(1)).max(1);
+    let origin = head.apply(camera.position);
+    let mut found: Vec<(f32, Vec3)> = inside
+        .iter()
+        .step_by(step)
+        .filter_map(|&i| {
+            let (x, y) = (i as u32 % mask.width, i as u32 / mask.width);
+            let uv = [
+                (x as f32 + 0.5) / mask.width as f32,
+                (y as f32 + 0.5) / mask.height as f32,
+            ];
+            let direction = rotate(head.orientation, camera.ray(uv));
+            let s = depth
+                .along(0, origin, direction)
+                .or_else(|| depth.along(1, origin, direction))?;
+            Some((s, [0, 1, 2].map(|k| origin[k] + s * direction[k])))
+        })
+        .collect();
+    if found.len() < samples.min(inside.len()) / 4 || found.is_empty() {
+        return None;
+    }
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some(found[found.len() / 2])
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {

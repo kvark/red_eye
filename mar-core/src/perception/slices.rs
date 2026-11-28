@@ -74,7 +74,16 @@ pub fn fit_inverse(pairs: &[(f32, f32)]) -> Option<InverseFit> {
     ranked.sort_by(|a, b| residual(a).total_cmp(&residual(b)));
     ranked.truncate(pairs.len() - pairs.len() / 5);
     let fit = solve(&ranked)?;
-    (fit.scale >= 0.0).then_some(fit)
+    // A fit must make nearer things nearer, and put everything it was fitted
+    // to at a sane depth: close to the headset, where its depth sensor
+    // fails, fits come out absurd (negative depth for half the view).
+    let (low, high) = ranked
+        .iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), &(r, _)| {
+            (l.min(r), h.max(r))
+        });
+    let sane = |r: f32| fit.depth(r).is_some_and(|s| (0.05..50.0).contains(&s));
+    (fit.scale >= 0.0 && sane(low) && sane(high)).then_some(fit)
 }
 
 /// Fit `relative` to the headset's depth over a `columns` × `rows` grid
@@ -132,12 +141,21 @@ impl InverseFit {
     }
 }
 
-/// The height in the world (the base space's `y`, which points up) of what
-/// each pixel of a `width` × `height` grid over the camera image shows,
-/// within `region` (normalised image coordinates; elsewhere the field is
-/// left at 0). `depth` gives each pixel's camera depth in metres from its
-/// relative inverse depth in `relative`.
-pub fn heights(
+/// The two fields slices are lines of, over a grid on the camera image:
+/// each pixel's height in the world (the base space's `y`, which points
+/// up), and its position along the head's horizontal right-hand axis.
+/// Lines of the first are horizontal slices; of the second, vertical ones
+/// across the view.
+pub struct Fields {
+    pub height: DepthMap,
+    pub side: DepthMap,
+}
+
+/// The [`Fields`] of what each pixel of a `width` × `height` grid over the
+/// camera image shows, within `region` (normalised image coordinates;
+/// elsewhere both are left at 0). `depth` gives each pixel's camera depth
+/// in metres from its relative inverse depth in `relative`.
+pub fn fields(
     camera: &CameraModel,
     head: &Pose,
     relative: &DepthMap,
@@ -145,16 +163,23 @@ pub fn heights(
     region: Rect,
     width: u32,
     height: u32,
-) -> DepthMap {
-    let mut field = DepthMap::new(width, height);
+) -> Fields {
+    let mut fields = Fields {
+        height: DepthMap::new(width, height),
+        side: DepthMap::new(width, height),
+    };
     let origin = head.apply(camera.position);
+    // The head's right, level: vertical slices stay upright when it rolls.
+    let right = rotate(head.orientation, [1.0, 0.0, 0.0]);
+    let level = (right[0] * right[0] + right[2] * right[2]).sqrt().max(1e-6);
+    let right = [right[0] / level, 0.0, right[2] / level];
     let x0 = ((region.min[0] * width as f32).floor().max(0.0)) as u32;
     let x1 = ((region.max[0] * width as f32).ceil() as u32).min(width);
     let y0 = ((region.min[1] * height as f32).floor().max(0.0)) as u32;
     let y1 = ((region.max[1] * height as f32).ceil() as u32).min(height);
-    // Each pixel's own height, or the nearest known one along its row, so
-    // the field has no holes for the line widths to trip over.
-    let mut last = origin[1];
+    // Each pixel's own values, or the last known along its row, so the
+    // fields have no holes for the line widths to trip over.
+    let mut last = [origin[1], 0.0];
     for y in y0..y1 {
         for x in x0..x1 {
             let uv = [
@@ -163,12 +188,18 @@ pub fn heights(
             ];
             if let Some(s) = depth(relative.sample(uv[0], uv[1])) {
                 let direction = rotate(head.orientation, camera.ray(uv));
-                last = origin[1] + s * direction[1];
+                let offset = direction.map(|d| s * d);
+                last = [
+                    origin[1] + offset[1],
+                    offset[0] * right[0] + offset[2] * right[2],
+                ];
             }
-            field.values[(y * width + x) as usize] = last;
+            let i = (y * width + x) as usize;
+            fields.height.values[i] = last[0];
+            fields.side.values[i] = last[1];
         }
     }
-    field
+    fields
 }
 
 /// Spacing of slices across an object of `extent` metres from top to
@@ -212,6 +243,12 @@ mod tests {
         assert!(fit.offset.abs() < 0.02, "{fit:?}");
         assert!((fit.depth(2.0 / 1.5).unwrap() - 1.5).abs() < 0.05);
         assert!(fit_inverse(&pairs[..5]).is_none(), "too few to trust");
+        // Pairs that only fit with depth behind the camera for some of
+        // them: rejected.
+        let absurd: Vec<(f32, f32)> = (1..=20)
+            .map(|i| (i as f32 * 0.1, if i < 10 { 0.1 } else { 5.0 }))
+            .collect();
+        assert!(fit_inverse(&absurd).is_none());
     }
 
     #[test]
@@ -224,8 +261,13 @@ mod tests {
         };
         let relative = DepthMap::new(8, 6);
         let region = Rect::new(0.0, 0.0, 1.0, 1.0);
-        let field = heights(&camera(), &head, &relative, |_| Some(2.0), region, 64, 48);
-        let at = |x: u32, y: u32| field.values[(y * 64 + x) as usize];
+        let field = fields(&camera(), &head, &relative, |_| Some(2.0), region, 64, 48);
+        let at = |x: u32, y: u32| field.height.values[(y * 64 + x) as usize];
+        let side = |x: u32, y: u32| field.side.values[(y * 64 + x) as usize];
+        // Vertical slices of a wall facing the head are upright: one
+        // sideways position down each column, rising to the right.
+        assert!((side(10, 0) - side(10, 47)).abs() < 1e-5);
+        assert!(side(50, 24) > side(10, 24) + 0.5);
         // Level along each row: horizontal slices of a wall are straight.
         assert!((at(0, 10) - at(63, 10)).abs() < 1e-5);
         // The middle row is at eye height; the bottom row is lower.
@@ -244,8 +286,8 @@ mod tests {
         };
         let relative = DepthMap::new(8, 6);
         let region = Rect::new(0.0, 0.0, 1.0, 1.0);
-        let field = heights(&camera(), &head, &relative, |_| Some(2.0), region, 64, 48);
-        let at = |x: u32, y: u32| field.values[(y * 64 + x) as usize];
+        let field = fields(&camera(), &head, &relative, |_| Some(2.0), region, 64, 48);
+        let at = |x: u32, y: u32| field.height.values[(y * 64 + x) as usize];
         assert!(
             (at(0, 24) - at(63, 24)).abs() > 0.2,
             "rows are no longer level"

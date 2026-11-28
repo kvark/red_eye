@@ -237,8 +237,12 @@ impl GradePass {
 pub struct WireframeStyle {
     /// Display-referred colour and overall opacity.
     pub color: [f32; 4],
-    /// Depth units between contour lines.
+    /// Field units between lines of the first field.
     pub spacing: f32,
+    /// Units between lines of the second field, 0 for none; and their
+    /// offset in fractions of it.
+    pub cross_spacing: f32,
+    pub cross_phase: f32,
     /// Contour line width, in target pixels.
     pub line_px: f32,
     /// Offset of the contours, in fractions of `spacing`; animate it for a
@@ -257,6 +261,8 @@ impl Default for WireframeStyle {
         Self {
             color: [1.0, 1.0, 1.0, 0.85],
             spacing: 0.1,
+            cross_spacing: 0.0,
+            cross_phase: 0.0,
             line_px: 1.5,
             phase: 0.0,
             highlight: 0,
@@ -272,6 +278,7 @@ struct WireframeParams {
     placement: [[f32; 4]; 3],
     color: [f32; 4],
     contour: [f32; 4],
+    cross: [f32; 4],
     style: [f32; 4],
 }
 
@@ -427,20 +434,34 @@ impl WireframePass {
             depth: Plane::new(
                 context,
                 "wireframe-depth",
-                gpu::TextureFormat::R32Float,
+                gpu::TextureFormat::Rg32Float,
                 [1, 1],
             ),
         }
     }
 
-    /// Record uploads of the latest mask and depth. The staging buffers are
-    /// reused, so call once the previous submission that read them is done.
+    /// Record uploads of the latest mask and field, lines of which are
+    /// drawn. The staging buffers are reused, so call once the previous
+    /// submission that read them is done.
     pub fn upload(
         &mut self,
         context: &gpu::Context,
         encoder: &mut gpu::CommandEncoder,
         mask: &crate::perception::dense::Mask,
         depth: &crate::perception::dense::DepthMap,
+    ) {
+        self.upload_fields(context, encoder, mask, depth, None);
+    }
+
+    /// [`WireframePass::upload`] with a second field, of the first's size,
+    /// whose lines are drawn too when the style spaces them.
+    pub fn upload_fields(
+        &mut self,
+        context: &gpu::Context,
+        encoder: &mut gpu::CommandEncoder,
+        mask: &crate::perception::dense::Mask,
+        first: &crate::perception::dense::DepthMap,
+        second: Option<&crate::perception::dense::DepthMap>,
     ) {
         self.mask.upload(
             context,
@@ -449,12 +470,22 @@ impl WireframePass {
             [mask.width, mask.height],
             &mask.ids,
         );
+        if let Some(second) = second {
+            assert_eq!(
+                (first.width, first.height),
+                (second.width, second.height),
+                "wireframe fields of different sizes"
+            );
+        }
+        let pairs: Vec<[f32; 2]> = (0..first.values.len())
+            .map(|i| [first.values[i], second.map_or(0.0, |s| s.values[i])])
+            .collect();
         self.depth.upload(
             context,
             encoder,
             "wireframe-depth",
-            [depth.width, depth.height],
-            bytemuck::cast_slice(&depth.values),
+            [first.width, first.height],
+            bytemuck::cast_slice(&pairs),
         );
     }
 
@@ -477,6 +508,12 @@ impl WireframePass {
                         style.line_px,
                         style.phase,
                         f32::from(style.highlight),
+                    ],
+                    cross: [
+                        style.cross_spacing.max(1e-6),
+                        style.cross_phase,
+                        if style.cross_spacing > 0.0 { 1.0 } else { 0.0 },
+                        0.0,
                     ],
                     style: [
                         style.fill,
@@ -763,12 +800,15 @@ pub struct WireframeOverlay<'a> {
     pub pass: &'a mut WireframePass,
     pub mask: &'a crate::perception::dense::Mask,
     pub depth: &'a crate::perception::dense::DepthMap,
+    /// A second field, drawn when the style spaces its lines.
+    pub cross: Option<&'a crate::perception::dense::DepthMap>,
     pub style: WireframeStyle,
 }
 
 impl Overlay for WireframeOverlay<'_> {
     fn prepare(&mut self, context: &gpu::Context, encoder: &mut gpu::CommandEncoder) {
-        self.pass.upload(context, encoder, self.mask, self.depth);
+        self.pass
+            .upload_fields(context, encoder, self.mask, self.depth, self.cross);
     }
 
     fn draw(

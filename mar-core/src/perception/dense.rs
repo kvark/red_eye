@@ -78,132 +78,226 @@ impl DepthMap {
     }
 }
 
-/// Silhouettes of boxed objects, cut out of their boxes by depth.
+/// Silhouettes of boxed objects, cut out by depth and by the image.
 ///
 /// A detector gives boxes, which hold background as well as the object.
-/// The object is the surface at the box's centre, where the detector puts
-/// it: grown from there across pixels whose depth changes smoothly, and
-/// stopped where depth jumps, at the object's edge. Depth Anything's edges
-/// are sharp, so this follows the object however much of its box it fills,
-/// and leaves out whatever else stands in the box. Cutting at the box's
-/// median depth instead lost the far half of anything filling its box, and
-/// kept anything near at the box's sides.
+/// Each silhouette is a seeded watershed: the object floods out from the
+/// box's centre, where the detector puts it, and its surroundings flood in
+/// from a ring just outside the box and from anything far behind it. Each
+/// pixel goes to whichever it can reach across the smallest boundary (the
+/// shortest-path forest of the largest step on the way), so they meet at
+/// the strongest boundary between them: the object's edge, wherever it
+/// touches its box and whatever texture it carries inside. What is seen
+/// through a gap in the object, far behind it, is background.
+///
+/// A boundary is a step in `depth` (relative to the box's spread of it)
+/// and, given the camera's `image` (luminance at any resolution), an edge
+/// in the image. Depth tells object from background; at the resolution
+/// and in the light a headset gets, it is soft, and the image's edges are
+/// sharp.
 ///
 /// Boxes are painted largest first, so a small object in front of a large
 /// one keeps its own id. Ids are each box's `id`.
-pub fn silhouettes(boxes: &[(u8, super::Rect)], depth: &DepthMap, width: u32, height: u32) -> Mask {
+pub fn silhouettes(
+    boxes: &[(u8, super::Rect)],
+    depth: &DepthMap,
+    image: Option<&DepthMap>,
+    width: u32,
+    height: u32,
+) -> Mask {
     let mut mask = Mask::new(width, height);
     let mut order: Vec<&(u8, super::Rect)> = boxes.iter().collect();
     let area = |r: &super::Rect| (r.max[0] - r.min[0]) * (r.max[1] - r.min[1]);
     order.sort_by(|a, b| area(&b.1).total_cmp(&area(&a.1)));
     for &&(id, rect) in &order {
-        for index in silhouette(rect, depth, width, height) {
+        for index in silhouette(rect, depth, image, width, height) {
             mask.ids[index] = id;
         }
     }
     mask
 }
 
-/// The largest step in depth between neighbouring pixels that is still the
-/// same surface, as a share of the box's spread of depth: well above a
-/// surface's own slope from pixel to pixel, well below the jump at an edge.
-const EDGE: f32 = 0.05;
+/// How much a step in depth, as a share of the box's spread per pixel,
+/// counts against one in the image's luminance, per pixel. Depth's steps
+/// are the surer sign of an object's edge.
+const DEPTH_WEIGHT: f32 = 4.0;
+
+/// How far past the box its surroundings are seeded, as a share of its
+/// size: detectors draw boxes tight, so the box's own border lies on the
+/// object.
+const MARGIN: f32 = 0.1;
 
 /// How far past its seeds toward its surroundings (the box's border) an
 /// object may reach, as a share of the way: a surface leaning back, but
-/// not the floor it stands on running off behind it, which is how growth
-/// otherwise leaks from an object into its support and on to what stands
-/// behind.
+/// not the floor it stands on running off behind it.
 const REACH: f32 = 0.6;
+
+/// How far in front of its surroundings, as a share of the box's spread
+/// of depth, an object must stand for what is behind it to count as
+/// background by depth alone. On a smooth slope there is no in front.
+const SEPARATION: f32 = 0.25;
+
+/// A little cost for flooding past the box, so that with no boundaries to
+/// go by, an object is its box.
+const OUTSIDE_COST: f32 = 0.02;
 
 /// One box's object, as indices into a `width` × `height` grid; see
 /// [`silhouettes`].
-fn silhouette(rect: super::Rect, depth: &DepthMap, width: u32, height: u32) -> Vec<usize> {
-    // The box's pixels on the grid, by their centres.
+fn silhouette(
+    rect: super::Rect,
+    depth: &DepthMap,
+    image: Option<&DepthMap>,
+    width: u32,
+    height: u32,
+) -> Vec<usize> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    // The box and the margin around it, on the grid, by pixel centres.
     let span = |min: f32, max: f32, n: u32| {
         let first = (min * n as f32 - 0.5).ceil().clamp(0.0, n as f32) as usize;
         let end = (max * n as f32 - 0.5).ceil().clamp(0.0, n as f32) as usize;
         (first, end.max(first))
     };
-    let (x0, x1) = span(rect.min[0], rect.max[0], width);
-    let (y0, y1) = span(rect.min[1], rect.max[1], height);
+    let (mx, my) = (
+        MARGIN * (rect.max[0] - rect.min[0]),
+        MARGIN * (rect.max[1] - rect.min[1]),
+    );
+    let outer = super::Rect {
+        min: [rect.min[0] - mx, rect.min[1] - my],
+        max: [rect.max[0] + mx, rect.max[1] + my],
+    };
+    let (x0, x1) = span(outer.min[0], outer.max[0], width);
+    let (y0, y1) = span(outer.min[1], outer.max[1], height);
     let (w, h) = (x1 - x0, y1 - y0);
     if w == 0 || h == 0 {
         return Vec::new();
     }
-    let values: Vec<f32> = (0..h)
-        .flat_map(|y| (0..w).map(move |x| (x, y)))
-        .map(|(x, y)| {
-            depth.sample(
-                ((x0 + x) as f32 + 0.5) / width as f32,
-                ((y0 + y) as f32 + 0.5) / height as f32,
-            )
+    let uv = |i: usize| {
+        (
+            ((x0 + i % w) as f32 + 0.5) / width as f32,
+            ((y0 + i / w) as f32 + 0.5) / height as f32,
+        )
+    };
+    let values: Vec<f32> = (0..w * h)
+        .map(|i| {
+            let (u, v) = uv(i);
+            depth.sample(u, v)
         })
         .collect();
-    let quantile = |sorted: &[f32], q: f32| sorted[((sorted.len() - 1) as f32 * q) as usize];
-    let mut sorted = values.clone();
-    sorted.sort_by(f32::total_cmp);
-    let (far, near) = (quantile(&sorted, 0.05), quantile(&sorted, 0.95));
-    // A box of one flat depth is all object.
-    let step = (EDGE * (near - far)).max(1e-6);
+    let in_box: Vec<bool> = (0..w * h)
+        .map(|i| {
+            let (u, v) = uv(i);
+            rect.contains([u, v])
+        })
+        .collect();
 
-    // Seeds: the nearer half of the box's middle third. Objects stand in
-    // front of what is behind them, and a see-through one (a bicycle) shows
-    // background at its centre.
-    let middle = |n: usize| (n / 3, (2 * n).div_ceil(3).max(n / 3 + 1));
-    let ((mx0, mx1), (my0, my1)) = (middle(w), middle(h));
-    let mut central: Vec<(usize, f32)> = (my0..my1)
-        .flat_map(|y| (mx0..mx1).map(move |x| y * w + x))
+    // The box's spread of depth, to measure steps against.
+    let quantile = |sorted: &[f32], q: f32| sorted[((sorted.len() - 1) as f32 * q) as usize];
+    let mut inside: Vec<f32> = (0..w * h)
+        .filter(|&i| in_box[i])
+        .map(|i| values[i])
+        .collect();
+    if inside.is_empty() {
+        return Vec::new();
+    }
+    inside.sort_by(f32::total_cmp);
+    let spread = (quantile(&inside, 0.95) - quantile(&inside, 0.05)).max(1e-6);
+
+    // The boundary between neighbours: the step in depth, against the
+    // box's spread of it, and in the image; a little more into the margin
+    // outside the box.
+    let luma: Option<Vec<f32>> = image.map(|image| {
+        (0..w * h)
+            .map(|i| {
+                let (u, v) = uv(i);
+                image.sample(u, v)
+            })
+            .collect()
+    });
+    let step = |a: usize, b: usize| {
+        let depth_step = DEPTH_WEIGHT * (values[b] - values[a]).abs() / spread;
+        let image_step = luma.as_ref().map_or(0.0, |luma| (luma[b] - luma[a]).abs());
+        depth_step + image_step + if in_box[b] { 0.0 } else { OUTSIDE_COST }
+    };
+
+    // Seeds. The object: the nearer half of the box's middle third, since
+    // objects stand in front of what is behind them and a see-through one
+    // (a bicycle) shows background at its centre.
+    const OBJECT: u8 = 1;
+    const AROUND: u8 = 2;
+    let mut label = vec![0u8; w * h];
+    let (bx0, bx1) = span(rect.min[0], rect.max[0], width);
+    let (by0, by1) = span(rect.min[1], rect.max[1], height);
+    let third = |a: usize, b: usize| {
+        (
+            a + (b - a) / 3,
+            (a + (2 * (b - a)).div_ceil(3)).max(a + (b - a) / 3 + 1),
+        )
+    };
+    let ((cx0, cx1), (cy0, cy1)) = (third(bx0, bx1), third(by0, by1));
+    let mut central: Vec<(usize, f32)> = (cy0..cy1.min(y1))
+        .flat_map(|y| (cx0..cx1.min(x1)).map(move |x| (y - y0) * w + (x - x0)))
         .map(|i| (i, values[i]))
         .collect();
+    if central.is_empty() {
+        return Vec::new();
+    }
     central.sort_by(|a, b| a.1.total_cmp(&b.1));
     let seeds = &central[central.len() / 2..];
     let seed_level = seeds[seeds.len() / 2].1;
-    // What surrounds the object: the median of the box's border.
-    let mut border: Vec<f32> = (0..w * h)
+    // The surroundings: the ring just outside the box, where it lies in the
+    // image (a side cut off by the image's edge is not seeded: the object
+    // may run on past it), and whatever is too far behind the object to be
+    // part of it.
+    let ring: Vec<usize> = (0..w * h)
         .filter(|&i| {
             let (x, y) = (i % w, i / w);
-            x == 0 || y == 0 || x + 1 == w || y + 1 == h
+            (x == 0 && outer.min[0] > 0.0)
+                || (y == 0 && outer.min[1] > 0.0)
+                || (x + 1 == w && outer.max[0] < 1.0)
+                || (y + 1 == h && outer.max[1] < 1.0)
         })
-        .map(|i| values[i])
         .collect();
+    let mut border: Vec<f32> = ring.iter().map(|&i| values[i]).collect();
     border.sort_by(f32::total_cmp);
-    let surroundings = quantile(&border, 0.5).min(seed_level);
+    let surroundings = if border.is_empty() {
+        quantile(&inside, 0.05)
+    } else {
+        quantile(&border, 0.5).min(seed_level)
+    };
     let floor = seed_level - REACH * (seed_level - surroundings);
 
-    let mut object = vec![false; w * h];
-    let mut queue: std::collections::VecDeque<usize> = seeds.iter().map(|&(i, _)| i).collect();
+    // Seeds cost nothing; every other pixel costs the largest step on its
+    // cheapest path from a seed, and takes that seed's side.
+    let mut cost = vec![f32::INFINITY; w * h];
+    let mut queue = BinaryHeap::new();
+    let mut seed = |i: usize, which: u8, queue: &mut BinaryHeap<_>| {
+        if label[i] == 0 {
+            label[i] = which;
+            cost[i] = 0.0;
+            queue.push((Reverse(0u32), i));
+        }
+    };
     for &(i, _) in seeds {
-        object[i] = true;
+        seed(i, OBJECT, &mut queue);
     }
-    while let Some(i) = queue.pop_front() {
-        let (x, y) = (i % w, i / w);
-        let neighbours = [
-            (x > 0).then(|| i - 1),
-            (x + 1 < w).then(|| i + 1),
-            (y > 0).then(|| i - w),
-            (y + 1 < h).then(|| i + w),
-        ];
-        for n in neighbours.into_iter().flatten() {
-            if !object[n] && values[n] >= floor && (values[n] - values[i]).abs() <= step {
-                object[n] = true;
-                queue.push_back(n);
+    for &i in &ring {
+        seed(i, AROUND, &mut queue);
+    }
+    if seed_level - surroundings > SEPARATION * spread {
+        for (i, &value) in values.iter().enumerate() {
+            if value < floor {
+                seed(i, AROUND, &mut queue);
             }
         }
     }
-
-    // Holes: background the box's border cannot reach is inside the object.
-    let mut outside = vec![false; w * h];
-    let mut queue: std::collections::VecDeque<usize> = (0..w * h)
-        .filter(|&i| {
-            let (x, y) = (i % w, i / w);
-            (x == 0 || y == 0 || x + 1 == w || y + 1 == h) && !object[i]
-        })
-        .collect();
-    for &i in &queue {
-        outside[i] = true;
-    }
-    while let Some(i) = queue.pop_front() {
+    // Costs are non-negative, so their bits order like their values.
+    let mut done = vec![false; w * h];
+    while let Some((_, i)) = queue.pop() {
+        if std::mem::replace(&mut done[i], true) {
+            continue;
+        }
         let (x, y) = (i % w, i / w);
         let neighbours = [
             (x > 0).then(|| i - 1),
@@ -212,16 +306,50 @@ fn silhouette(rect: super::Rect, depth: &DepthMap, width: u32, height: u32) -> V
             (y + 1 < h).then(|| i + w),
         ];
         for n in neighbours.into_iter().flatten() {
-            if !object[n] && !outside[n] {
-                outside[n] = true;
-                queue.push_back(n);
+            if done[n] {
+                continue;
+            }
+            let through = cost[i].max(step(i, n));
+            if through < cost[n] {
+                cost[n] = through;
+                label[n] = label[i];
+                queue.push((Reverse(through.to_bits()), n));
             }
         }
     }
     (0..w * h)
-        .filter(|&i| !outside[i])
+        .filter(|&i| label[i] == OBJECT)
         .map(|i| (y0 + i / w) * width as usize + x0 + i % w)
         .collect()
+}
+
+/// `frame`'s luminance, `0..=1`, averaged down to `width` × `height`: the
+/// image a depth map was made from, at its resolution, to read beside it.
+pub fn luma_map(frame: &crate::frame::Frame, width: u32, height: u32) -> DepthMap {
+    let mut map = DepthMap::new(width, height);
+    let luma = frame.luma();
+    let (fw, fh) = (frame.width as usize, frame.height as usize);
+    for y in 0..height as usize {
+        let (sy0, sy1) = (
+            y * fh / height as usize,
+            ((y + 1) * fh / height as usize).max(y * fh / height as usize + 1),
+        );
+        for x in 0..width as usize {
+            let (sx0, sx1) = (
+                x * fw / width as usize,
+                ((x + 1) * fw / width as usize).max(x * fw / width as usize + 1),
+            );
+            let mut sum = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    sum += u32::from(luma[sy * fw + sx]);
+                }
+            }
+            let n = ((sy1 - sy0) * (sx1 - sx0)) as f32;
+            map.values[y * width as usize + x] = sum as f32 / n / 255.0;
+        }
+    }
+    map
 }
 
 /// The median of `depth` over the pixels `mask` marks, or `None` where it
@@ -273,7 +401,7 @@ mod tests {
         // of the image, which the box over the whole width half covers.
         let mut depth = DepthMap::new(8, 8);
         depth.fill(|u, v| if u < 0.5 && v > 0.25 { 5.0 } else { 1.0 });
-        let mask = silhouettes(&[(7, Rect::new(0.0, 0.25, 1.0, 1.0))], &depth, 8, 8);
+        let mask = silhouettes(&[(7, Rect::new(0.0, 0.25, 1.0, 1.0))], &depth, None, 8, 8);
         for y in 0..8 {
             for x in 0..8 {
                 let expected = if x < 4 && y >= 2 { 7 } else { 0 };
@@ -303,7 +431,7 @@ mod tests {
     fn a_silhouette_is_the_whole_object_and_nothing_beside_it() {
         let mut depth = DepthMap::new(96, 96);
         depth.fill(toy_in_a_tray);
-        let mask = silhouettes(&[(1, Rect::new(0.08, 0.1, 0.9, 0.9))], &depth, 96, 96);
+        let mask = silhouettes(&[(1, Rect::new(0.08, 0.1, 0.9, 0.9))], &depth, None, 96, 96);
         let (mut object, mut found, mut stray) = (0, 0, 0);
         for y in 0..96 {
             for x in 0..96 {
@@ -324,16 +452,58 @@ mod tests {
     }
 
     #[test]
-    fn holes_in_an_object_are_filled() {
+    fn what_is_seen_through_an_object_is_background_and_a_dimple_is_not() {
         // A ring of near depth around a far centre: a frame, say.
         let mut depth = DepthMap::new(64, 64);
         depth.fill(|u, v| {
             let d = ((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt();
             if (0.1..0.3).contains(&d) { 4.0 } else { 1.0 }
         });
-        let mask = silhouettes(&[(1, Rect::new(0.1, 0.1, 0.9, 0.9))], &depth, 64, 64);
-        assert_eq!(mask.ids[32 * 64 + 32], 1, "the hole is part of the object");
-        assert_eq!(mask.ids[8 * 64 + 8], 0, "outside the ring is not");
+        let mask = silhouettes(&[(1, Rect::new(0.1, 0.1, 0.9, 0.9))], &depth, None, 64, 64);
+        assert_eq!(mask.ids[32 * 64 + 32], 0, "the far wall seen through it");
+        assert_eq!(mask.ids[32 * 64 + 45], 1, "the ring itself");
+        assert_eq!(mask.ids[8 * 64 + 8], 0, "outside the ring");
+        // The same ring with a shallow dimple for a centre: all object.
+        depth.fill(|u, v| {
+            let d = ((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt();
+            if d < 0.1 {
+                3.5
+            } else if d < 0.3 {
+                4.0
+            } else {
+                1.0
+            }
+        });
+        let mask = silhouettes(&[(1, Rect::new(0.1, 0.1, 0.9, 0.9))], &depth, None, 64, 64);
+        assert_eq!(mask.ids[32 * 64 + 32], 1, "the dimple is part of it");
+    }
+
+    #[test]
+    fn image_edges_cut_where_depth_is_soft() {
+        // Depth rises gently across the box with no step at all, as Depth
+        // Anything's does in dim light; the image shows a dark object on a
+        // light ground. The image's edge is the outline.
+        let mut depth = DepthMap::new(64, 64);
+        depth.fill(|u, _| 1.0 + u);
+        let mut image = DepthMap::new(64, 64);
+        let object = |u: f32, v: f32| (u - 0.5).abs() < 0.2 && (v - 0.5).abs() < 0.25;
+        image.fill(|u, v| if object(u, v) { 0.15 } else { 0.8 });
+        let rect = Rect::new(0.2, 0.2, 0.8, 0.8);
+        let mask = silhouettes(&[(1, rect)], &depth, Some(&image), 64, 64);
+        let (mut wrong, mut total) = (0, 0);
+        for y in 0..64 {
+            for x in 0..64 {
+                let (u, v) = ((x as f32 + 0.5) / 64.0, (y as f32 + 0.5) / 64.0);
+                if rect.contains([u, v]) {
+                    total += 1;
+                    wrong += ((mask.ids[y * 64 + x] == 1) != object(u, v)) as u32;
+                }
+            }
+        }
+        assert!(
+            (wrong as f32) < 0.03 * total as f32,
+            "{wrong} of {total} wrong"
+        );
     }
 
     #[test]
@@ -346,6 +516,7 @@ mod tests {
                 (2, Rect::new(0.0, 0.0, 1.0, 1.0)),
             ],
             &depth,
+            None,
             4,
             4,
         );

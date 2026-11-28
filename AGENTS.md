@@ -56,7 +56,7 @@ is a crate implementing `mar_shell::Vision`, built into an APK of its own.
 | `red-eye/src/hud/` | RedEye's HUD: mechanics as time-driven state, named target and its match, the T2-style panels |
 | `red-eye/examples/hud.rs` | Detector, tracker, a named target and the HUD over a photo, to PNGs |
 | `red-eye/src/effects.rs`, `target.rs` | Boot, damage and shutdown looks; the named target remembered in the world |
-| `code-sight/src/` | CodeSight as a `Vision`: the passthrough graded dark green, code raining over it read from the camera image (`rain.rs`, `shaders/rain.wgsl`) |
+| `code-sight/src/` | CodeSight as a `Vision`: the passthrough graded dark green, code raining over it read from the camera image (`shaders/code.wgsl`), on the room's surfaces from the headset's depth (`surface.rs`), or on one plane until then (`rain.rs`) |
 | `code-sight/examples/preview.rs` | The code over a photo, to PNGs |
 | `tools/` | Python host tooling: model fetch and preparation, references |
 

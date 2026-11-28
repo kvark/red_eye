@@ -359,11 +359,20 @@ The plan, as it was:
 **Status: first prototype, running on the Quest at 72 Hz.** A second app,
 `code-sight`, on the same shell and core:
 - The compositor's passthrough is graded a dark green (`look::green_lut`).
-- Code rains over the whole view (`rain.rs`, `shaders/rain.wgsl`):
-  columns of glyphs, two drops a column at their own speeds. The camera
-  image modulates it: brighter and denser along edges and over light,
-  faint over flat dark, and edges also show as code between drops. Past
-  the camera's view, the rain falls faint.
+- Code rains in columns of glyphs, two drops a column at their own
+  speeds (`shaders/code.wgsl`). The camera image modulates it: brighter
+  and denser along edges and over light, faint over flat dark, and edges
+  also show as code between drops.
+- The code lies on the room's surfaces (`surface.rs`,
+  `shaders/surface.wgsl`). The headset's depth becomes a mesh in the
+  world, every other depth pixel, drawn for each eye from its own pose, so
+  each glyph sits at the depth of the surface behind it. Triangles that
+  span a jump in depth (over 15%) are left open, so objects stand apart
+  from what is behind them. The glyph grid is in screen space: each spot
+  of the mesh is projected into the camera's view from the head now. Code
+  keeps one density on screen, near or far, both eyes agree on it, and it
+  wraps over surfaces, foreshortened as they turn away. Until depth
+  arrives, the code is drawn on one plane (`rain.rs`).
 - The glyphs are our own: each is three to six strokes picked from a dozen
   in its cell (bars, half-height uprights, slants), changing at their own
   pace. No font, glyph set or footage from the film.
@@ -371,9 +380,9 @@ The plan, as it was:
   that it is green and follows the scene.
 
 Next:
-- Draw the rain in the world, not over the camera image's plane: columns on
-  the room's surfaces from the headset's depth, so code runs down walls
-  and over objects in stereo, and holds still as the head turns.
+- See it worn: whether the code reads as on the surfaces, and how it holds
+  as the head turns (the grid follows the head, the mesh the world).
+- The mesh is from the left eye's depth; the right eye's far edge has none.
 - People and objects as code: the detector and depth (RedEye's outline cut)
   give silhouettes to fill with dense, bright code, and outlines to trace.
 - A boot of its own (the view filling with code), built on RedEye's

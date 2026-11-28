@@ -1,5 +1,17 @@
-//! The falling code (`shaders/rain.wgsl`), drawn over the camera image's
-//! place in each eye and read from the camera image itself.
+//! The falling code on one plane (`shaders/rain.wgsl`): over the camera
+//! image's place in each eye, read from the camera image itself. CodeSight
+//! draws it until the headset's depth puts the code on the room's surfaces
+//! ([`crate::surface`]).
+
+/// A pass's shader: its own entry points, with the code every pass shares
+/// (`shaders/code.wgsl`) after them.
+pub fn shader_source(entry: &str) -> String {
+    format!(
+        "{entry}
+{}",
+        include_str!("shaders/code.wgsl")
+    )
+}
 
 use blade_graphics as gpu;
 use mar_core::render::Placement;
@@ -65,8 +77,9 @@ pub struct RainPass {
 
 impl RainPass {
     pub fn new(context: &gpu::Context, color_format: gpu::TextureFormat) -> Self {
+        let source = shader_source(include_str!("shaders/rain.wgsl"));
         let shader = context.create_shader(gpu::ShaderDesc {
-            source: include_str!("shaders/rain.wgsl"),
+            source: &source,
             naga_module: None,
         });
         let layout = <Data as gpu::ShaderData>::layout();

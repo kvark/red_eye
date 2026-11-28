@@ -111,3 +111,122 @@ fn the_code_is_green_and_follows_the_scene() {
     camera.destroy(&context);
     pass.destroy(&context);
 }
+
+/// The code on a surface: drawn on a plane two metres ahead where the
+/// headset sensed it, and nowhere it sensed nothing.
+#[test]
+#[ignore = "requires a working GPU context"]
+fn the_code_lies_on_sensed_surfaces() {
+    use code_sight::surface::SurfacePass;
+    use mar_core::projection::{CameraModel, Pose};
+
+    struct Surface<'a> {
+        pass: &'a mut SurfacePass,
+        camera: &'a mut GradePass,
+        frame: &'a Frame,
+        model: CameraModel,
+        points: Vec<[f32; 4]>,
+        size: [u32; 2],
+        time: f32,
+    }
+    impl Overlay for Surface<'_> {
+        fn prepare(&mut self, context: &gpu::Context, encoder: &mut gpu::CommandEncoder) {
+            self.camera.upload(context, encoder, self.frame);
+            self.pass.upload(context, &self.points, self.size);
+        }
+        fn draw(&self, pass: &mut gpu::RenderCommandEncoder, _: Placement, linear: bool) {
+            let quarter = std::f32::consts::FRAC_PI_4;
+            let image = self.model.image_from_world(&Pose::IDENTITY);
+            let size = [self.frame.width, self.frame.height];
+            let style = Style {
+                columns: 40,
+                ..Style::default()
+            };
+            self.pass.draw(
+                pass,
+                self.camera.luma(),
+                &Pose::IDENTITY,
+                [-quarter, quarter, quarter, -quarter],
+                image,
+                size,
+                &style,
+                self.time,
+                linear,
+            );
+        }
+        fn submitted(&mut self, _: &gpu::SyncPoint) {}
+    }
+
+    let context = mar_core::init_context(None).expect("no GPU");
+    let (w, h) = (320u32, 320u32);
+    let mut frame = Frame::new(w, h, Eye::Left);
+    frame.luma_mut().fill(200);
+    // The eye and the camera at the head, 90 degrees across, looking ahead.
+    let model = CameraModel {
+        focal: [w as f32 / 2.0; 2],
+        principal: [w as f32 / 2.0; 2],
+        size: [w, h],
+        orientation: [1.0, 0.0, 0.0, 0.0],
+        position: [0.0; 3],
+    };
+    // A plane 2 m ahead, 6 m across; sensed left of x = 1 m only, which is
+    // three quarters of the way across the view.
+    let size = [32u32, 32];
+    let points: Vec<[f32; 4]> = (0..size[1])
+        .flat_map(|j| (0..size[0]).map(move |i| (i, j)))
+        .map(|(i, j)| {
+            let x = -3.0 + 6.0 * i as f32 / 31.0;
+            let y = 3.0 - 6.0 * j as f32 / 31.0;
+            if x <= 1.0 {
+                [x, y, -2.0, 2.0]
+            } else {
+                [0.0; 4]
+            }
+        })
+        .collect();
+    let format = gpu::TextureFormat::Rgba8Unorm;
+    let mut pass = SurfacePass::new(&context, format);
+    let mut camera = GradePass::new(&context, format, [w, h]);
+    let mut black = Grade::t1();
+    black.lift = 0.0;
+    black.black = 1.0;
+    black.white = 1.0;
+    let (mut sensed, mut unsensed) = (0u32, 0u32);
+    for time in [0.3f32, 1.7, 3.1] {
+        let mut overlay = Surface {
+            pass: &mut pass,
+            camera: &mut camera,
+            frame: &frame,
+            model,
+            points: points.clone(),
+            size,
+            time,
+        };
+        let pixels = mar_core::render::render_offscreen(
+            &context,
+            &frame,
+            &black,
+            0.0,
+            &[],
+            &mut [&mut overlay],
+        );
+        for y in 0..h {
+            for x in 0..w {
+                let p = &pixels[((y * w + x) * 4) as usize..][..3];
+                let lit = p[1] > 60;
+                if lit {
+                    assert!(p[1] >= p[0] && p[1] >= p[2], "not green: {p:?}");
+                }
+                if x < w * 6 / 10 {
+                    sensed += lit as u32;
+                } else if x > w * 8 / 10 {
+                    unsensed += lit as u32;
+                }
+            }
+        }
+    }
+    assert!(sensed > 1000, "too little code on the surface: {sensed}");
+    assert_eq!(unsensed, 0, "code where nothing was sensed");
+    camera.destroy(&context);
+    pass.destroy(&context);
+}

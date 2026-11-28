@@ -53,6 +53,17 @@ pub fn multiply(a: Quat, b: Quat) -> Quat {
     ]
 }
 
+/// The rows of the rigid map from a pose's parent frame into the pose's
+/// own: each row an axis of the pose, with its offset. A point `p` is at
+/// `row · [p, 1]` along each axis.
+pub fn world_to_view(pose: &Pose) -> [[f32; 4]; 3] {
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|axis| {
+        let c = rotate(pose.orientation, axis);
+        let t = -(c[0] * pose.position[0] + c[1] * pose.position[1] + c[2] * pose.position[2]);
+        [c[0], c[1], c[2], t]
+    })
+}
+
 /// A rigid pose: orientation and position, of something in a parent frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pose {
@@ -142,6 +153,27 @@ impl CameraModel {
             1.0,
         ];
         rotate(self.orientation, local)
+    }
+
+    /// The rows of the map from a point in the base space, with the head
+    /// at `head`, to where it shows in the image: rows · `[x, y, z, 1]` is
+    /// `[u s, v s, s]`, with `u, v` normalised image coordinates and `s`
+    /// the depth along the camera's axis. A shader projects with it.
+    pub fn image_from_world(&self, head: &Pose) -> [[f32; 4]; 3] {
+        let camera = Pose {
+            orientation: multiply(head.orientation, self.orientation),
+            position: head.apply(self.position),
+        };
+        let [ex, ey, ez] = world_to_view(&camera);
+        let [w, h] = self.size.map(|s| s as f32);
+        let mix = |a: [f32; 4], fa: f32, b: [f32; 4], fb: f32| {
+            [0, 1, 2, 3].map(|i| fa * a[i] + fb * b[i])
+        };
+        [
+            mix(ex, self.focal[0] / w, ez, self.principal[0] / w),
+            mix(ey, self.focal[1] / h, ez, self.principal[1] / h),
+            ez,
+        ]
     }
 
     /// Where the head's line of sight, at `distance` metres, shows in the
@@ -402,6 +434,26 @@ mod tests {
         let (uv, depth) = camera.locate([3.0, 0.0, -2.0]);
         assert!(uv[0] > 1.0 && (depth - 2.0).abs() < 1e-6, "{uv:?} {depth}");
         assert!(camera.locate([0.0, 0.0, 1.0]).1 < 0.0);
+        // The matrix a shader projects with agrees, for a head anywhere.
+        let half = 0.3f32;
+        let q = [0.1 * half.sin(), half.sin(), 0.0, half.cos()];
+        let norm = q.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let head = Pose {
+            orientation: q.map(|v| v / norm),
+            position: [0.4, 1.6, -0.2],
+        };
+        let rows = camera.image_from_world(&head);
+        for point in [[0.3, 1.9, -2.5], [-0.5, 1.2, -1.0]] {
+            let p = [point[0], point[1], point[2], 1.0];
+            let [u, v, s] = rows.map(|r| (0..4).map(|i| r[i] * p[i]).sum::<f32>());
+            let (expected, depth) = camera.locate(head.inverse_apply(point));
+            assert!(
+                close([u / s, v / s], expected, 1e-4),
+                "{:?} {expected:?}",
+                [u / s, v / s]
+            );
+            assert!((s - depth).abs() < 1e-4);
+        }
         // A ray and its projection agree.
         let uv = [0.3, 0.7];
         let r = camera.ray(uv);

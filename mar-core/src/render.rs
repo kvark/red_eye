@@ -747,13 +747,7 @@ impl MeshPass {
         now: f32,
         linear_target: bool,
     ) {
-        // World to eye: the eye's axes as rows, and its position.
-        let columns = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-            .map(|axis| crate::projection::rotate(eye.orientation, axis));
-        let view = columns.map(|c| {
-            let t = -(c[0] * eye.position[0] + c[1] * eye.position[1] + c[2] * eye.position[2]);
-            [c[0], c[1], c[2], t]
-        });
+        let view = crate::projection::world_to_view(eye);
         let fade = ((now - self.arrived) / Self::FADE).clamp(0.0, 1.0);
         let previous = 1 - self.current;
         for (slot, alpha) in [(previous, 1.0 - fade), (self.current, fade)] {

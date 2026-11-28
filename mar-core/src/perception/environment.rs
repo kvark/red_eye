@@ -79,6 +79,20 @@ impl EnvironmentDepth {
         (z.is_finite() && z > 0.0).then_some(z)
     }
 
+    /// The sensed surface at pixel `x, y` of view `layer`, in base space,
+    /// with its distance ahead of the view; `None` where nothing was
+    /// sensed.
+    pub fn point(&self, layer: usize, x: u32, y: u32) -> Option<(Vec3, f32)> {
+        let [w, h] = self.size;
+        let index = (layer * h as usize + y as usize) * w as usize + x as usize;
+        let z = self.linear(*self.raw.get(index)?)?;
+        let view = &self.views[layer];
+        let [l, r, u, d] = view.fov.map(f32::tan);
+        let uv = [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32];
+        let (tx, ty) = (l + uv[0] * (r - l), u - uv[1] * (u - d));
+        Some((view.pose.apply([tx * z, ty * z, -z]), z))
+    }
+
     /// The sensed distance ahead of view `layer` where `point` lands in its
     /// image, with the point's own distance ahead of it.
     pub fn sample(&self, layer: usize, point: Vec3) -> Option<(f32, f32)> {
@@ -431,6 +445,31 @@ mod tests {
         let finite = EnvironmentDepth { far: 10.0, ..depth };
         // The far plane stores 1, so just under it is just under 10 m.
         assert!((finite.linear(0.99999).unwrap() - 10.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn each_pixel_is_a_point_on_the_surface() {
+        let depth = wall([0.0, 1.6, 0.0], 2.0);
+        // The middle pixel is straight ahead; a corner one, out to the side
+        // at the same depth.
+        let (middle, z) = depth.point(0, 16, 16).unwrap();
+        assert!((z - 2.0).abs() < 1e-3);
+        assert!(
+            middle[0] > 0.0 && middle[0] < 0.1 && (middle[2] + 2.0).abs() < 1e-3,
+            "{middle:?}"
+        );
+        let (corner, _) = depth.point(0, 0, 0).unwrap();
+        assert!(
+            corner[0] < -1.8 && corner[1] > 3.4 && (corner[2] + 2.0).abs() < 1e-3,
+            "{corner:?}"
+        );
+        // And sampling the point gives its depth back.
+        let (sensed, ahead) = depth.sample(0, corner).unwrap();
+        assert!((sensed - ahead).abs() < 1e-3);
+        // Nothing sensed, no point.
+        let mut empty = depth.clone();
+        empty.raw.fill(1.0);
+        assert_eq!(empty.point(0, 3, 3), None);
     }
 
     #[test]

@@ -14,7 +14,9 @@ shapes, which folds the shape arithmetic away. Writes:
   and `logits.bin` from onnxruntime;
 - `commands.txt`: every phrase of the command grammar with its token ids,
   so the app needs no tokenizer. One line per phrase:
-  `ACTION<TAB>LABEL<TAB>PHRASE<TAB>IDS`, where LABEL is a COCO name or `-`;
+  `ACTION<TAB>LABEL<TAB>PHRASE<TAB>IDS`, where ACTION is `track`, `cancel`
+  or `effect`, and LABEL a COCO name, an effect (`boot`, `damage`,
+  `shutdown`) or `-`;
 - with `--speech WAV` (16 kHz mono), `speech.bin` holding it padded or cut
   to length, and `speech.txt` with what free decoding hears in it, for the
   end-to-end test.
@@ -41,6 +43,14 @@ VERBS = ["Track", "Target", "Find", "Lock on", "Lock onto", "Follow"]
 # None of them, too: people say "target teddy bear".
 ARTICLES = ["the", "a", "that", ""]
 CANCELS = ["Cancel", "Stop", "Stand down", "Abort"]
+# Whole-view effects: turning on, taking damage, turning off. Kept apart
+# from the cancels by sound: "shut down" is near "stand down", so the
+# shutdowns lean on "power".
+EFFECTS = {
+    "boot": ["Power up", "Power on", "Boot up", "Reboot", "Wake up", "System on"],
+    "damage": ["Glitch", "Malfunction", "Take damage", "System failure", "Wobble"],
+    "shutdown": ["Power down", "Power off", "Shut down", "System off", "Go dark"],
+}
 # What people say for a COCO class that is not its name.
 SYNONYMS = {
     "person": ["man", "woman", "guy", "human", "kid", "child"],
@@ -76,6 +86,9 @@ def phrases(names):
                     yield "track", name, " ".join(w for w in (verb, article, spoken) if w)
     for cancel in CANCELS:
         yield "cancel", "-", cancel
+    for effect, spoken in EFFECTS.items():
+        for phrase in spoken:
+            yield "effect", effect, phrase
 
 
 def simplify(model, shapes):

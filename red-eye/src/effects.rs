@@ -10,9 +10,13 @@
 //! - **Shutdown**: the view collapses to a line, the line to a dot, the dot
 //!   fades, and it stays black until the next boot.
 //!
+//! Damage plays when the head is jolted ([`Jolt`]), and any of them when
+//! asked by voice.
+//!
 //! Everything here is a function of the time since the effect began, so it
 //! is tested without a GPU, and replays the same way every time.
 
+use mar_core::projection::{Pose, conjugate, multiply};
 use mar_core::render::Curtain;
 
 /// What the view looks like at one moment.
@@ -49,6 +53,17 @@ pub enum Effect {
     Boot,
     Damage,
     Shutdown,
+}
+
+impl From<mar_core::voice::Effect> for Effect {
+    fn from(effect: mar_core::voice::Effect) -> Self {
+        use mar_core::voice::Effect as Said;
+        match effect {
+            Said::Boot => Self::Boot,
+            Said::Damage => Self::Damage,
+            Said::Shutdown => Self::Shutdown,
+        }
+    }
 }
 
 impl Effect {
@@ -233,9 +248,140 @@ fn shutdown(t: f32) -> Look {
     look
 }
 
+/// Notices the head jolted: turned or moved faster than people do when
+/// they only look around, as when the headset is knocked or shaken. Damage
+/// plays on it.
+///
+/// Speeds come from the head's pose frame to frame. A tracking hiccup can
+/// jump the pose in one frame, so the speed must hold for
+/// [`JOLT_FRAMES`]; and a pause between frames is no motion at all.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Jolt {
+    last: Option<(Pose, f32)>,
+    /// Frames in a row over the limits.
+    over: u32,
+    /// When it last fired.
+    fired: Option<f32>,
+    /// The fastest turn in the current window of [`PEAK_WINDOW`], degrees
+    /// a second, and when the window began: to tune the limit by.
+    peak: f32,
+    window: f32,
+}
+
+/// Seconds the fastest turn is kept over, about a log line's period.
+const PEAK_WINDOW: f32 = 5.0;
+
+/// Degrees a second of turning, and metres a second of moving, that count
+/// as a jolt.
+pub const JOLT_TURN: f32 = 200.0;
+pub const JOLT_SPEED: f32 = 2.0;
+/// Frames in a row a jolt must hold for.
+pub const JOLT_FRAMES: u32 = 2;
+/// Seconds after one jolt before another can fire.
+pub const JOLT_REST: f32 = 2.5;
+/// A gap between frames longer than this is a pause, not motion.
+const JOLT_GAP: f32 = 0.2;
+
+impl Jolt {
+    /// Follow the head to `head` at `now`; whether a jolt starts.
+    pub fn update(&mut self, head: &Pose, now: f32) -> bool {
+        let Some((last, then)) = self.last.replace((*head, now)) else {
+            return false;
+        };
+        let dt = now - then;
+        if dt <= 0.0 || dt > JOLT_GAP {
+            self.over = 0;
+            return false;
+        }
+        let turn = multiply(conjugate(last.orientation), head.orientation);
+        let angle = 2.0 * turn[3].abs().min(1.0).acos();
+        let turning = angle.to_degrees() / dt;
+        let moved = (0..3)
+            .map(|i| (head.position[i] - last.position[i]).powi(2))
+            .sum::<f32>();
+        let moving = moved.sqrt() / dt;
+        if now - self.window >= PEAK_WINDOW {
+            self.window = now;
+            self.peak = 0.0;
+        }
+        self.peak = self.peak.max(turning);
+        if turning < JOLT_TURN && moving < JOLT_SPEED {
+            self.over = 0;
+            return false;
+        }
+        self.over += 1;
+        let rested = self.fired.is_none_or(|at| now - at >= JOLT_REST);
+        if self.over >= JOLT_FRAMES && rested {
+            self.fired = Some(now);
+            return true;
+        }
+        false
+    }
+
+    /// The fastest turn of late, degrees a second.
+    pub fn peak(&self) -> f32 {
+        self.peak
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The head turned `degrees` about the vertical, at `x` metres.
+    fn head(degrees: f32, x: f32) -> Pose {
+        let half = degrees.to_radians() * 0.5;
+        Pose {
+            orientation: [0.0, half.sin(), 0.0, half.cos()],
+            position: [x, 1.6, 0.0],
+        }
+    }
+
+    #[test]
+    fn a_fast_turn_jolts_and_looking_around_does_not() {
+        let mut jolt = Jolt::default();
+        let dt = 1.0 / 72.0;
+        // Looking around at 90 degrees a second: nothing.
+        for i in 0..72 {
+            assert!(!jolt.update(&head(90.0 * i as f32 * dt, 0.0), i as f32 * dt));
+        }
+        assert!((jolt.peak() - 90.0).abs() < 1.0);
+        // A whip of the head at 400 degrees a second: once, on its second
+        // frame, then not again while it rests.
+        let start = 2.0;
+        let fired: Vec<bool> = (0..20)
+            .map(|i| jolt.update(&head(400.0 * i as f32 * dt, 0.0), start + i as f32 * dt))
+            .collect();
+        assert_eq!(fired.iter().filter(|&&f| f).count(), 1);
+        assert!(fired[2], "{fired:?}");
+        // After its rest, another jolt fires again.
+        let later = start + JOLT_REST + 1.0;
+        jolt.update(&head(0.0, 0.0), later);
+        jolt.update(&head(10.0, 0.0), later + dt);
+        assert!(jolt.update(&head(20.0, 0.0), later + 2.0 * dt));
+    }
+
+    #[test]
+    fn a_tracking_jump_or_a_pause_is_not_a_jolt() {
+        let mut jolt = Jolt::default();
+        let dt = 1.0 / 72.0;
+        jolt.update(&head(0.0, 0.0), 0.0);
+        // One frame's jump of the pose, then still.
+        assert!(!jolt.update(&head(40.0, 0.5), dt));
+        assert!(!jolt.update(&head(40.0, 0.5), 2.0 * dt));
+        // A second's pause, with the head somewhere else after it.
+        assert!(!jolt.update(&head(120.0, 1.0), 1.5));
+        assert!(!jolt.update(&head(120.0, 1.0), 1.5 + dt));
+    }
+
+    #[test]
+    fn being_knocked_sideways_jolts() {
+        let mut jolt = Jolt::default();
+        let dt = 1.0 / 72.0;
+        // Three metres a second sideways.
+        let fired = (0..4).any(|i| jolt.update(&head(0.0, 3.0 * i as f32 * dt), i as f32 * dt));
+        assert!(fired);
+    }
 
     #[test]
     fn it_starts_off_boots_open_and_shuts_down_to_black() {

@@ -444,8 +444,13 @@ into `blade-egui`, so Starcom and RedEye share it, is a later Blade change.
   "mysql"). Decoding constrained to the command grammar ("track | target |
   find | lock on" + "the | a" + a COCO label, or "cancel") gets 8 to 10 of
   10. So the app decodes through a token trie of that grammar, precomputed
-  offline from the tokenizer, plus a synonym table. Blocked on Meganeura
-  item 4.
+  offline from the tokenizer, plus a synonym table. The grammar also
+  names the view's effects: "power up | reboot | ..." boots it, "glitch |
+  malfunction | wobble | ..." damages it, "power down | shut down | go dark
+  | ..." turns it off. On the Quest, synthetic recordings of these in two
+  voices all decode right, "shut down" apart from "stand down" (cancel),
+  and speech that is no command scores −5.5 or lower against the −1.5
+  cut-off.
 
 ## Frame budget at 24 Hz
 

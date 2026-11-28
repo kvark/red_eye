@@ -91,6 +91,7 @@ adb shell mkdir -p /data/local/tmp/red_eye && adb push ref/yolox_nano.safetensor
 adb push ref/dfine_nano_640x480/model.onnx /data/local/tmp/red_eye/dfine_nano.onnx   # preferred when present
 adb push ref/depth_small_224x168/model.onnx /data/local/tmp/red_eye/depth_small.onnx   # the wireframe's depth
 adb shell "echo motorcycle > /data/local/tmp/red_eye/target"   # name a target without voice
+adb shell "echo wobble > /data/local/tmp/red_eye/effect"   # boot, wobble or shutdown, without voice
 ```
 
 ## Rules

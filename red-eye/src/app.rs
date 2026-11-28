@@ -21,7 +21,7 @@ use mar_core::render::{BoxPass, EffectPass, GradePass, MeshPass, MeshStyle};
 use mar_core::voice::Command;
 use mar_shell::{CAPTURE_SIZE, Config, EyeView, Senses, Vision};
 
-use crate::effects::{Effect, Effects, Look};
+use crate::effects::{Effect, Effects, Jolt, Look};
 use crate::hud::targeting::Phase;
 use crate::hud::{self, Hud, Telemetry};
 use crate::outline::{self, GridLock, Job, Outline, PLACEMENT_RANGE};
@@ -121,6 +121,8 @@ pub struct RedEye {
     /// has started.
     effect_stamp: Option<std::time::SystemTime>,
     booted: bool,
+    /// Damage when the head is jolted.
+    jolt: Jolt,
     hud_canvas: Canvas,
     hud: Hud,
     /// Camera depth of the plane overlays are placed on, following the
@@ -417,6 +419,7 @@ impl Vision for RedEye {
             effect_pass: EffectPass::new(context, format),
             effect_stamp: None,
             booted: false,
+            jolt: Jolt::default(),
             // The HUD canvas's layers each cover the camera image at its own
             // resolution, laid out at one pixel per point.
             hud_canvas: Canvas::new(context, hud::canvas_size(CAPTURE_SIZE), 1.0, format),
@@ -481,6 +484,9 @@ impl Vision for RedEye {
             self.booted = true;
             self.effects.start(Effect::Boot, time);
         }
+        if self.jolt.update(&senses.head, time) {
+            self.effects.start(Effect::Damage, time);
+        }
         self.look = self.effects.look(time);
         // Without the compositor's passthrough, RedEye draws the camera; and
         // while an effect plays, as it may tear the picture.
@@ -542,6 +548,7 @@ impl Vision for RedEye {
                 match heard.recognition.command {
                     Command::Track(label) => self.hud.set_target(Some(label), time),
                     Command::Cancel => self.hud.set_target(None, time),
+                    Command::Effect(effect) => self.effects.start(effect.into(), time),
                 }
             }
             self.hud.voice.heard = Some((heard.recognition.phrase.clone(), heard.accepted, time));
@@ -671,7 +678,7 @@ impl Vision for RedEye {
 
     fn status(&self) -> String {
         format!(
-            "exposure {:.2}, fit {:.3?}, sliced depth {:.2?} m, plane {:.2} m, ranges {:.1?} | {:?}, sighting {:.1?}",
+            "exposure {:.2}, fit {:.3?}, sliced depth {:.2?} m, plane {:.2} m, ranges {:.1?} | {:?}, sighting {:.1?}, fastest turn {:.0} deg/s",
             self.exposure,
             self.fit.map(|f| (f.scale, f.offset)),
             self.sliced_depth,
@@ -681,6 +688,7 @@ impl Vision for RedEye {
             self.hud
                 .sighting
                 .map(|s| (s.range, s.bearing, s.uv.is_some(), s.since_seen)),
+            self.jolt.peak(),
         )
     }
 

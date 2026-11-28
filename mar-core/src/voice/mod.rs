@@ -9,7 +9,7 @@ pub mod grammar;
 pub mod moonshine;
 pub mod vad;
 
-pub use grammar::{Command, Grammar, Recognition};
+pub use grammar::{Command, Effect, Grammar, Recognition};
 pub use moonshine::Moonshine;
 pub use vad::{Vad, VadConfig};
 

@@ -26,6 +26,31 @@ pub enum Command {
     Track(Label),
     /// Drop the target.
     Cancel,
+    /// Play a whole-view effect; how it looks is the app's.
+    Effect(Effect),
+}
+
+/// The whole-view effects a vision can be told to play.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// Turn the view on, or replay its start.
+    Boot,
+    /// Show the view taking damage.
+    Damage,
+    /// Turn the view off.
+    Shutdown,
+}
+
+impl Effect {
+    /// From its name in `commands.txt`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "boot" => Some(Self::Boot),
+            "damage" => Some(Self::Damage),
+            "shutdown" => Some(Self::Shutdown),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -44,9 +69,10 @@ pub struct Grammar {
 
 impl Grammar {
     /// Parse `commands.txt`: `ACTION<TAB>LABEL<TAB>PHRASE<TAB>IDS` per
-    /// line, where ACTION is `track` or `cancel`, LABEL a COCO name or `-`,
-    /// PHRASE the words, and IDS their token ids without the start and end
-    /// tokens.
+    /// line, where ACTION is `track`, `cancel` or `effect`; LABEL a COCO
+    /// name for `track`, an [`Effect`] (`boot`, `damage`, `shutdown`) for
+    /// `effect`, else `-`; PHRASE the words; and IDS their token ids without
+    /// the start and end tokens.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut grammar = Self {
             nodes: vec![Node::default()],
@@ -69,6 +95,9 @@ impl Grammar {
                     Command::Track(Label::from_name(label).ok_or_else(|| fail("unknown label"))?)
                 }
                 "cancel" => Command::Cancel,
+                "effect" => {
+                    Command::Effect(Effect::from_name(label).ok_or_else(|| fail("unknown effect"))?)
+                }
                 _ => return Err(fail("unknown action")),
             };
             let ids = ids
@@ -187,7 +216,8 @@ mod tests {
                             track\tbicycle\tTrack the bike\t10 11 13\n\
                             track\tperson\tTrack the person\t10 11 14 15\n\
                             track\tperson\tFind the person\t20 11 14 15\n\
-                            cancel\t-\tCancel\t30\n";
+                            cancel\t-\tCancel\t30\n\
+                            effect\tshutdown\tPower down\t50 51\n";
 
     /// A model that strongly expects `said` and gives everything else a
     /// flat low score.
@@ -203,11 +233,12 @@ mod tests {
     #[test]
     fn grammar_parses_and_shares_prefixes() {
         let grammar = Grammar::parse(COMMANDS).unwrap();
-        assert_eq!(grammar.phrases(), 5);
+        assert_eq!(grammar.phrases(), 6);
         // Start, four tokens, end.
         assert_eq!(grammar.longest(), 6);
         assert!(Grammar::parse("track\tunicorn\tTrack the unicorn\t1\n").is_err());
         assert!(Grammar::parse("dance\t-\tDance\t1\n").is_err());
+        assert!(Grammar::parse("effect\tdance\tDance\t1\n").is_err());
         assert!(Grammar::parse("cancel\t-\t30\n").is_err());
         assert!(Grammar::parse("").is_err());
     }
@@ -225,6 +256,9 @@ mod tests {
         assert!(heard.confidence > -0.01, "{}", heard.confidence);
         let heard = decode(&grammar, model(&[30])).unwrap();
         assert_eq!(heard.command, Command::Cancel);
+        let heard = decode(&grammar, model(&[50, 51])).unwrap();
+        assert_eq!(heard.command, Command::Effect(Effect::Shutdown));
+        assert_eq!(heard.phrase, "Power down");
     }
 
     #[test]

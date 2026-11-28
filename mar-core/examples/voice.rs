@@ -83,6 +83,7 @@ fn main() -> Result<(), String> {
                     let what = match heard.command {
                         Command::Track(label) => format!("track {}", label.name()),
                         Command::Cancel => "cancel".into(),
+                        Command::Effect(effect) => format!("effect {effect:?}"),
                     };
                     let verdict = if heard.confidence > MIN_CONFIDENCE {
                         "accept"

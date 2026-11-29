@@ -408,8 +408,11 @@ Next:
   strongest. Marked cells are code all over: standing code, drops at full
   strength, paler. The wall seen past an object, inside its box, stays the
   room's (GPU test: 32% of the object's cells lit, 3.6% of the wall past
-  it). Next: silhouettes from RedEye's outline cut rather than box and
-  depth band; trace outlines brighter.
+  it). Outlines are traced in the brightest, palest glyphs: a cell of an
+  object is on its outline when the sensed surface a cell away, looked up
+  in the headset's depth, is not part of it (GPU test: 14.5% of the
+  border's pixels pale, none of the middle's). Next: silhouettes from
+  RedEye's outline cut rather than box and depth band.
 - A start of its own: **done** (`boot.rs`). Black, the code raining in over
   the black, and the room coming up under it after 2.4 s.
 - Tune on the headset: glyph size, density, how dark the world is, and the

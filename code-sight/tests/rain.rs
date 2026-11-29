@@ -419,3 +419,45 @@ fn marked_objects_are_code_all_over() {
         "the wall past it is marked: {past} vs {room}"
     );
 }
+
+/// A marked object's outline is traced in the palest, brightest glyphs:
+/// they gather along the box's border, not inside it.
+#[test]
+#[ignore = "requires a working GPU context"]
+fn a_marked_objects_outline_is_traced() {
+    let inside = |u: f32, v: f32| (0.4..0.6).contains(&u) && (0.4..0.6).contains(&v);
+    let depth = depth_image(|_, u, v| Some(if inside(u, v) { 1.0 } else { 2.5 }));
+    let marks = [Mark {
+        rect: [0.3, 0.3, 0.7, 0.7],
+        near: 0.7,
+        far: 1.3,
+        strength: 1.0,
+    }];
+    let (mut border, mut border_n, mut middle, mut middle_n) = (0u32, 0u32, 0u32, 0u32);
+    for time in [0.4f32, 1.9, 3.3] {
+        let (pixels, w) = render_marked(&depth, &marks, 0, Pose::IDENTITY, time);
+        for (i, p) in pixels.chunks(4).enumerate() {
+            let (u, v) = (
+                (i as u32 % w) as f32 / w as f32,
+                (i as u32 / w) as f32 / w as f32,
+            );
+            // Pale: red as well as green, as only the brightest glyphs are.
+            let pale = (p[0] > 150 && p[1] > 150) as u32;
+            let near_edge = |t: f32| (0.39..0.45).contains(&t) || (0.55..0.61).contains(&t);
+            let within = |t: f32| (0.39..0.61).contains(&t);
+            if within(u) && within(v) && (near_edge(u) || near_edge(v)) {
+                border += pale;
+                border_n += 1;
+            } else if (0.46..0.54).contains(&u) && (0.46..0.54).contains(&v) {
+                middle += pale;
+                middle_n += 1;
+            }
+        }
+    }
+    let (border, middle) = (
+        border as f32 / border_n as f32,
+        middle as f32 / middle_n as f32,
+    );
+    assert!(border > 0.02, "no outline traced: {border}");
+    assert!(border > 3.0 * middle, "border {border}, middle {middle}");
+}

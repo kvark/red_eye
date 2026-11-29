@@ -155,6 +155,42 @@ fn image_uv(world: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(dot(params.image_x, p), dot(params.image_y, p)) / s;
 }
 
+// The headset's sensed surface in the direction of `world` from this eye's
+// depth view: where the ray through it meets what was sensed, or `world`
+// itself where nothing was.
+fn sensed_toward(world: vec3<f32>) -> vec3<f32> {
+    // Into the depth view: the rows of its rigid transform, inverted.
+    let d = world - vec3<f32>(params.depth_x.w, params.depth_y.w, params.depth_z.w);
+    let local = params.depth_x.xyz * d.x + params.depth_y.xyz * d.y + params.depth_z.xyz * d.z;
+    if local.z >= -1e-4 {
+        return world;
+    }
+    let t = local.xy / -local.z;
+    let l = params.depth_fov.x;
+    let r = params.depth_fov.y;
+    let u = params.depth_fov.z;
+    let dn = params.depth_fov.w;
+    let uv = vec2<f32>((t.x - l) / (r - l), (u - t.y) / (u - dn));
+    if any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) {
+        return world;
+    }
+    let size = params.depth_size.xy;
+    let pixel = vec2<u32>(uv * size);
+    let raw = depth[params.counts.x + pixel.y * u32(size.x) + pixel.x];
+    if raw < 0.0 || raw >= 1.0 {
+        return world;
+    }
+    let ndc = 2.0 * raw - 1.0;
+    let near = params.depth_size.z;
+    let far = params.depth_size.w;
+    var z = 2.0 * near / (1.0 - ndc);
+    if far > 0.0 {
+        z = 2.0 * far * near / ((far + near) - ndc * (far - near));
+    }
+    let sensed = vec4<f32>(local * (z / -local.z), 1.0);
+    return vec3<f32>(dot(params.depth_x, sensed), dot(params.depth_y, sensed), dot(params.depth_z, sensed));
+}
+
 // How much a point of the world is part of a marked object: in its box as
 // the camera saw it, at its depth.
 fn object_at(world: vec3<f32>) -> f32 {
@@ -183,7 +219,22 @@ fn code_on(world: vec3<f32>, plane: vec2<f32>, axis_u: vec3<f32>, axis_v: vec3<f
     // The scene under the cell's middle, as the camera sees it.
     let middle = (floor(at) + 0.5) * cell - plane;
     let centre = world + axis_u * middle.x + axis_v * middle.y;
-    let scene = vec3<f32>(scene_at(image_uv(centre), 1.0 / params.grid.xy), object_at(centre));
+    let object = object_at(centre);
+    // On an object's outline when the surface a cell away is not part of
+    // it: a neighbour is the sensed surface in its direction, which past
+    // the object's edge is what is behind. Looked at only inside objects,
+    // so the room costs nothing more.
+    var outline = 0.0;
+    if object > 0.0 {
+        let across = axis_u * cell.x;
+        let down = axis_v * cell.y;
+        let inside = min(
+            min(object_at(sensed_toward(centre + across)), object_at(sensed_toward(centre - across))),
+            min(object_at(sensed_toward(centre + down)), object_at(sensed_toward(centre - down))),
+        );
+        outline = select(0.0, object, inside <= 0.0);
+    }
+    let scene = vec4<f32>(scene_at(image_uv(centre), 1.0 / params.grid.xy), object, outline);
     // Where a cell would be under a few pixels across, it fades out: a
     // surface seen edge on, or a seam between planes.
     let pixels = cell / max(crowd, vec2<f32>(1e-6));

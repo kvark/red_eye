@@ -87,9 +87,11 @@ fn scene_at(centre: vec2<f32>, step: vec2<f32>) -> vec2<f32> {
 // counting down the flow), in display-referred premultiplied colour.
 // `seed` sets one grid apart from another; drops come round again every
 // so many rows, so a grid can run on without end; `scene` is the edge and
-// light under the cell, as `scene_at` reads them, and how much the cell is
-// part of a marked object: objects are code all over, brighter and paler.
-fn code_cells(at: vec2<f32>, seed: u32, scene: vec3<f32>) -> vec4<f32> {
+// light under the cell, as `scene_at` reads them; how much the cell is
+// part of a marked object, which is code all over, brighter and paler; and
+// whether it is on such an object's outline, which is traced in the
+// brightest glyphs.
+fn code_cells(at: vec2<f32>, seed: u32, scene: vec4<f32>) -> vec4<f32> {
     let t = params.grid.z;
     let whole = vec2<i32>(floor(at));
     // Signed cells, hashed by their bits, with the grid's seed mixed in.
@@ -127,7 +129,7 @@ fn code_cells(at: vec2<f32>, seed: u32, scene: vec3<f32>) -> vec4<f32> {
     let flicker = 0.5 + 0.5 * hash(vec3<u32>(cell, u32(t * 3.0)));
     let standing = max(params.head.a * edge, 0.75 * object) * flicker;
     let strength = max(rain, standing);
-    let lead = head * (0.4 + 0.6 * max(edge, light));
+    let lead = max(head * (0.4 + 0.6 * max(edge, light)), scene.w * (0.7 + 0.3 * flicker));
     // Most cells show nothing at any moment: skip their strokes, the
     // dearest part.
     if strength + lead <= 0.0 {
@@ -162,5 +164,5 @@ fn code_at(uv: vec2<f32>) -> vec4<f32> {
     let size = params.grid.xy;
     let at = uv * size;
     let scene = scene_at((floor(at) + 0.5) / size, 1.0 / size);
-    return finish(code_cells(at, 0u, vec3<f32>(scene, 0.0)));
+    return finish(code_cells(at, 0u, vec4<f32>(scene, 0.0, 0.0)));
 }

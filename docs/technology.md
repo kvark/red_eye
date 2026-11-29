@@ -532,7 +532,8 @@ frame rate, so a vision caps it (`Vision::detect_interval`):
 
 RedEye detects at 5 Hz. Its boxes are placed from the pose their frame was
 taken at, so they stay on their objects between detections, and tracks
-coast through the gaps. CodeSight runs YOLOX-Nano at 10 Hz and holds
+coast through the gaps. Finer submission chunks do not help at that rate:
+8 chunks gave 41–47 Hz against 2 chunks' 49–51. CodeSight runs YOLOX-Nano at 10 Hz and holds
 72 Hz.
 
 ## Risks and open questions

@@ -7,9 +7,10 @@ use std::time::Duration;
 use blade_graphics as gpu;
 use mar_core::perception::environment;
 use mar_core::projection::Pose;
-use mar_core::render::GradePass;
+use mar_core::render::{Curtain, EffectPass, GradePass};
 use mar_shell::{CAPTURE_SIZE, Config, EyeView, Senses, Vision};
 
+use crate::boot::{self, Start};
 use crate::look;
 use crate::objects::{self, Mark};
 use crate::rain::{RainPass, Style};
@@ -27,6 +28,11 @@ pub struct CodeSight {
     /// frame they were found in was taken.
     marks: Vec<Mark>,
     detected: Option<Pose>,
+    /// The start: black, the code raining in, then the room under it. When
+    /// it began, and how the view looks this frame.
+    started: Option<f32>,
+    start: Start,
+    curtain: EffectPass,
     time: f32,
     /// Whether a camera image has arrived yet: before one, there is no
     /// scene to read.
@@ -51,6 +57,9 @@ impl Vision for CodeSight {
             style: Style::default(),
             marks: Vec::new(),
             detected: None,
+            started: None,
+            start: boot::start(0.0),
+            curtain: EffectPass::new(context, format),
             time: 0.0,
             seen: false,
         }
@@ -71,6 +80,8 @@ impl Vision for CodeSight {
         senses: &Senses,
     ) {
         self.time = senses.time;
+        let started = *self.started.get_or_insert(senses.time);
+        self.start = boot::start(senses.time - started);
         if let Some(frame) = senses.frame {
             self.camera.upload(context, encoder, frame);
             self.seen = true;
@@ -94,9 +105,20 @@ impl Vision for CodeSight {
     }
 
     fn draw(&mut self, pass: &mut gpu::RenderCommandEncoder, eye: &EyeView) {
+        // The room hidden under black while it comes up, under the code.
+        let dark = Curtain {
+            dim: self.start.dark,
+            ..Curtain::OPEN
+        };
+        self.curtain
+            .draw(pass, &dark, eye.extent, self.time, eye.linear_target);
         if !self.seen {
             return;
         }
+        let style = Style {
+            opacity: self.style.opacity * self.start.code,
+            ..self.style
+        };
         if self.surface.ready()
             && let Some(ref camera) = eye.camera
         {
@@ -110,7 +132,7 @@ impl Vision for CodeSight {
                 camera,
                 &self.marks,
                 self.detected.as_ref().unwrap_or(&eye.head),
-                &self.style,
+                &style,
                 self.time,
                 eye.linear_target,
             );
@@ -121,7 +143,7 @@ impl Vision for CodeSight {
             self.camera.luma(),
             eye.placement,
             CAPTURE_SIZE,
-            &self.style,
+            &style,
             self.time,
             eye.linear_target,
         );
@@ -141,6 +163,7 @@ impl Vision for CodeSight {
         self.camera.destroy(context);
         self.rain.destroy(context);
         self.surface.destroy(context);
+        self.curtain.destroy(context);
     }
 }
 

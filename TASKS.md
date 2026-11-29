@@ -404,7 +404,7 @@ Next:
   room's (GPU test: 32% of the object's cells lit, 3.6% of the wall past
   it). Next: silhouettes from RedEye's outline cut rather than box and
   depth band; trace outlines brighter.
-- A boot of its own (the view filling with code), built on RedEye's
-  effects.
+- A start of its own: **done** (`boot.rs`). Black, the code raining in over
+  the black, and the room coming up under it after 2.4 s.
 - Tune on the headset: glyph size, density, how dark the world is, and the
   cost (each cell samples the camera five times).

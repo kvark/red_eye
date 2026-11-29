@@ -14,6 +14,7 @@
 //! adb shell pm grant rust.code_sight_xr horizonos.permission.HEADSET_CAMERA
 //! ```
 
+pub mod boot;
 pub mod look;
 pub mod objects;
 pub mod rain;

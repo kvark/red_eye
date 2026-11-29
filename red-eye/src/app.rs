@@ -24,6 +24,7 @@ use mar_shell::{CAPTURE_SIZE, Config, EyeView, Senses, Vision};
 use crate::effects::{Effect, Effects, Jolt, Look};
 use crate::hud::targeting::Phase;
 use crate::hud::{self, Hud, Telemetry};
+use crate::inset;
 use crate::outline::{self, GridLock, Job, Outline, PLACEMENT_RANGE};
 use crate::target::{self, Memory};
 
@@ -127,6 +128,13 @@ pub struct RedEye {
     booted: bool,
     /// Damage when the head is jolted.
     jolt: Jolt,
+    /// The acquisition inset: the camera frame frozen when a target was
+    /// matched, the part of it shown and when it froze; the match it is
+    /// for, and whether a frame is still to be frozen for it.
+    frozen: GradePass,
+    inset: Option<([f32; 4], f32)>,
+    inset_for: Option<f32>,
+    freeze: bool,
     hud_canvas: Canvas,
     hud: Hud,
     /// Camera depth of the plane overlays are placed on, following the
@@ -424,6 +432,10 @@ impl Vision for RedEye {
             effect_stamp: None,
             booted: false,
             jolt: Jolt::default(),
+            frozen: GradePass::new(context, format, CAPTURE_SIZE),
+            inset: None,
+            inset_for: None,
+            freeze: false,
             // The HUD canvas's layers each cover the camera image at its own
             // resolution, laid out at one pixel per point.
             hud_canvas: Canvas::new(context, hud::canvas_size(CAPTURE_SIZE), 1.0, format),
@@ -558,6 +570,31 @@ impl Vision for RedEye {
             self.hud.voice.heard = Some((heard.recognition.phrase.clone(), heard.accepted, time));
         }
 
+        // A new lock freezes the next camera frame into the inset, framed on
+        // the target; it shows for a while, resolving as it comes.
+        if let Phase::Match { since, .. } = self.hud.targeting.phase()
+            && self.inset_for != Some(since)
+        {
+            self.inset_for = Some(since);
+            self.freeze = true;
+        }
+        if self.freeze
+            && let Some(frame) = senses.frame
+            && let Some(track) = self
+                .matched()
+                .and_then(|id| senses.tracks.iter().find(|t| t.id == id))
+        {
+            self.frozen.upload(context, encoder, frame);
+            self.inset = Some((inset::crop(&track.rect), time));
+            self.freeze = false;
+        }
+        if let Some((_, at)) = self.inset
+            && time - at > inset::SHOWN
+        {
+            self.inset = None;
+        }
+        self.hud.inset = self.inset.map(|(_, at)| time - at);
+
         // The target, where it is from the head now; its mesh faint while
         // it is lost.
         self.hud.sighting = match (self.memory, senses.camera) {
@@ -661,8 +698,21 @@ impl Vision for RedEye {
             );
         }
         // The panels as of now, holding still with the head rather than
-        // jumping with each detection.
+        // jumping with each detection; the acquisition inset among them.
         let panels = eye.place_at(None, PANEL_DISTANCE).shifted(look.shake);
+        if let Some((crop, at)) = self.inset
+            && look.hud > 0.0
+        {
+            self.frozen.draw_inset(
+                pass,
+                &self.exposed_grade(),
+                panels.within(inset::RECT),
+                crop,
+                inset::mosaic(self.time - at),
+                self.time,
+                eye.linear_target,
+            );
+        }
         self.hud_canvas.composite_region(
             pass,
             panels,
@@ -710,6 +760,7 @@ impl Vision for RedEye {
         self.box_pass.destroy(context);
         self.mesh.destroy(context);
         self.effect_pass.destroy(context);
+        self.frozen.destroy(context);
         self.hud_canvas.destroy(context);
     }
 }

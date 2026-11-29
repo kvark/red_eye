@@ -37,6 +37,16 @@ fn place(local: vec2<f32>) -> vec4<f32> {
 var luma_texture: texture_2d<f32>;
 var luma_sampler: sampler;
 
+// What of the image to show, and how: the region of it drawn over the
+// placed quad (min u, min v, max u, max v); and mosaic cells across and
+// down (0 for none), and whether this is an inset, which draws nothing
+// outside its quad, rather than the whole view.
+struct Crop {
+    rect: vec4<f32>,
+    style: vec4<f32>,
+}
+var<uniform> crop: Crop;
+
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -105,9 +115,19 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
     if outside {
+        if crop.style.z > 0.5 {
+            discard;
+        }
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    var luma = textureSampleLevel(luma_texture, luma_sampler, in.uv + vec2<f32>(shift, 0.0), 0.0).r;
+    // A mosaic reads each cell's middle.
+    var at = in.uv;
+    if crop.style.x > 0.0 {
+        let cells = crop.style.xy;
+        at = (floor(at * cells) + 0.5) / cells;
+    }
+    let texel = mix(crop.rect.xy, crop.rect.zw, at);
+    var luma = textureSampleLevel(luma_texture, luma_sampler, texel + vec2<f32>(shift, 0.0), 0.0).r;
 
     let pixel = vec2<u32>(in.position.xy);
     let grain = params.effects.x;

@@ -564,3 +564,96 @@ fn the_curtain_closes_to_black_and_opens_from_a_line() {
     assert!(red(&line, 100, 30) < 3, "light above the line");
     pass.destroy(&context);
 }
+
+/// An inset shows its crop of the image over its quad and nothing outside
+/// it, and a mosaic shows it in flat blocks.
+#[test]
+#[ignore = "requires a working GPU context"]
+fn an_inset_draws_its_crop_in_its_quad_only() {
+    use mar_core::render::{GradePass, Overlay, Placement};
+
+    // The grade without grain, vignette or scanlines, which vary from
+    // pixel to pixel.
+    fn plain() -> Grade {
+        let mut grade = Grade::t1();
+        grade.grain = 0.0;
+        grade.vignette = 0.0;
+        grade.scanline_depth = 0.0;
+        grade
+    }
+
+    struct Inset<'a> {
+        pass: &'a mut GradePass,
+        frame: &'a Frame,
+        rect: [f32; 4],
+        mosaic: [f32; 2],
+    }
+    impl Overlay for Inset<'_> {
+        fn prepare(
+            &mut self,
+            context: &blade_graphics::Context,
+            encoder: &mut blade_graphics::CommandEncoder,
+        ) {
+            self.pass.upload(context, encoder, self.frame);
+        }
+        fn draw(
+            &self,
+            pass: &mut blade_graphics::RenderCommandEncoder,
+            _: Placement,
+            linear: bool,
+        ) {
+            let quad = Placement::FULLSCREEN.within([0.25, 0.25, 0.75, 0.75]);
+            self.pass
+                .draw_inset(pass, &plain(), quad, self.rect, self.mosaic, 0.0, linear);
+        }
+        fn submitted(&mut self, _: &blade_graphics::SyncPoint) {}
+    }
+
+    let context = mar_core::init_context(None).expect("no GPU");
+    let w = 200u32;
+    // Bright on the left half, dark on the right; a gradient down the
+    // left for the mosaic.
+    let mut frame = Frame::new(w, w, Eye::Left);
+    for y in 0..w {
+        for x in 0..w {
+            frame.luma_mut()[(y * w + x) as usize] = if x < w / 2 {
+                120 + (y * 120 / w) as u8
+            } else {
+                10
+            };
+        }
+    }
+    let format = blade_graphics::TextureFormat::Rgba8Unorm;
+    let mut pass = GradePass::new(&context, format, [w, w]);
+    let mut render = |rect: [f32; 4], mosaic: [f32; 2]| {
+        let mut inset = Inset {
+            pass: &mut pass,
+            frame: &frame,
+            rect,
+            mosaic,
+        };
+        mar_core::render::render_offscreen(&context, &frame, &plain(), 0.0, &[], &mut [&mut inset])
+    };
+    let red = |pixels: &[u8], x: u32, y: u32| pixels[((y * w + x) * 4) as usize];
+    // The dark half, inset over the middle.
+    let dark = render([0.5, 0.0, 1.0, 1.0], [0.0, 0.0]);
+    assert!(
+        red(&dark, 60, 100) < 40,
+        "the inset shows the dark half: {}",
+        red(&dark, 60, 100)
+    );
+    assert!(
+        red(&dark, 20, 100) > 100,
+        "outside the inset, the frame as it was"
+    );
+    // The bright half in 2x2 blocks: flat within each.
+    let blocks = render([0.0, 0.0, 0.5, 1.0], [2.0, 2.0]);
+    assert!(red(&blocks, 60, 60) > 100);
+    assert_eq!(red(&blocks, 60, 60), red(&blocks, 90, 90), "one block");
+    assert_ne!(
+        red(&blocks, 60, 60),
+        red(&blocks, 60, 140),
+        "two blocks down a gradient"
+    );
+    pass.destroy(&context);
+}

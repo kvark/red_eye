@@ -16,6 +16,7 @@
 
 pub mod effects;
 pub mod hud;
+pub mod inset;
 pub mod outline;
 pub mod target;
 

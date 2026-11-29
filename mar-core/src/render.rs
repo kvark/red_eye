@@ -40,6 +40,20 @@ impl Placement {
         }
     }
 
+    /// The placement of a quad over `rect` (`[min x, min y, max x, max y]`,
+    /// normalised, y down) of the area this one places: a panel within a
+    /// layer.
+    pub fn within(self, rect: [f32; 4]) -> Self {
+        let [u0, v0, u1, v1] = rect;
+        // The quad's local space onto the outer quad's: scaled and moved.
+        let (hx, hy) = (u1 - u0, v1 - v0);
+        let (cx, cy) = (u0 + u1 - 1.0, 1.0 - (v0 + v1));
+        let row = |r: [f32; 4]| [r[0] * hx, r[1] * hy, r[0] * cx + r[1] * cy + r[2], 0.0];
+        Self {
+            rows: self.rows.map(row),
+        }
+    }
+
     /// The same placement moved by `offset` in normalised device
     /// coordinates (2 is the target's width or height), after projection:
     /// a shake of whatever it places, straight across the view.
@@ -70,10 +84,26 @@ impl Placement {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct Crop {
+    rect: [f32; 4],
+    style: [f32; 4],
+}
+
+impl Crop {
+    /// The whole image, over the whole view.
+    const WHOLE: Self = Self {
+        rect: [0.0, 0.0, 1.0, 1.0],
+        style: [0.0; 4],
+    };
+}
+
 #[derive(blade_macros::ShaderData)]
 struct GradeData {
     params: GradeUniforms,
     placement: Placement,
+    crop: Crop,
     luma_texture: gpu::TextureView,
     luma_sampler: gpu::Sampler,
 }
@@ -246,12 +276,45 @@ impl GradePass {
     ) {
         let mut params = grade.uniforms(time, linear_target);
         params.frame[2] = tear;
+        self.bind_and_draw(pass, params, placement, Crop::WHOLE);
+    }
+
+    /// Draw `rect` (`[min u, min v, max u, max v]`) of the image as an inset
+    /// over the quad `placement` places, and nothing outside it: a
+    /// freeze-frame zoom. With `mosaic` (cells across and down) above zero,
+    /// it shows in blocks, as an image resolving.
+    pub fn draw_inset(
+        &self,
+        pass: &mut gpu::RenderCommandEncoder,
+        grade: &Grade,
+        placement: Placement,
+        rect: [f32; 4],
+        mosaic: [f32; 2],
+        time: f32,
+        linear_target: bool,
+    ) {
+        let params = grade.uniforms(time, linear_target);
+        let crop = Crop {
+            rect,
+            style: [mosaic[0], mosaic[1], 1.0, 0.0],
+        };
+        self.bind_and_draw(pass, params, placement, crop);
+    }
+
+    fn bind_and_draw(
+        &self,
+        pass: &mut gpu::RenderCommandEncoder,
+        params: GradeUniforms,
+        placement: Placement,
+        crop: Crop,
+    ) {
         let mut pc = pass.with(&self.pipeline);
         pc.bind(
             0,
             &GradeData {
                 params,
                 placement,
+                crop,
                 luma_texture: self.view,
                 luma_sampler: self.sampler,
             },
@@ -1250,6 +1313,29 @@ mod tests {
         let row = |r: [f32; 4]| r[0] * v[0] + r[1] * v[1] + r[2] * v[2];
         let w = row(p.rows[2]);
         [row(p.rows[0]) / w, row(p.rows[1]) / w]
+    }
+
+    #[test]
+    fn a_placement_within_puts_the_quad_over_its_rect() {
+        let p = Placement {
+            rows: [
+                [0.8, 0.1, 0.0, 0.0],
+                [0.0, 0.9, 0.1, 0.0],
+                [0.1, 0.0, 1.0, 0.0],
+            ],
+        };
+        let rect = [0.25, 0.5, 0.75, 1.0];
+        let inner = p.within(rect);
+        // The inner quad's corners land where the rect's corners do in the
+        // outer quad: local x right, y up; the rect's v runs down.
+        for (local, uv) in [([-1.0, 1.0], [0.25, 0.5]), ([1.0, -1.0], [0.75, 1.0])] {
+            let outer = [2.0 * uv[0] - 1.0, 1.0 - 2.0 * uv[1]];
+            let (a, b) = (apply(&inner, local), apply(&p, outer));
+            assert!(
+                (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5,
+                "{a:?} {b:?}"
+            );
+        }
     }
 
     #[test]

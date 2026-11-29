@@ -279,8 +279,11 @@ because the lines come from interpolated values.
     brightness: match them, or tear only the HUD;
   - real self-tests in the log: model load times, GPU timing.
 - Compass rose from head yaw (M11).
-- Acquisition inset (M4): a mosaic-resolving crop of the target's head
-  region.
+- Acquisition inset (M4): **done** (`inset.rs`, `GradePass::draw_inset`).
+  On a new lock, the next camera frame is frozen, cropped to the target
+  with room around it, and shown in a framed panel bottom right under
+  "TARGET ACQUIRED", resolving from blocks of 4 to 32 across in 0.6 s, for
+  6 s. Next: the head region for people, once pose finds it.
 - Size assessment (M5): needs depth (item 5); pose refines it.
 - Threat assessment (M7): people counts and trajectories, never labelling a
   real person a threat.

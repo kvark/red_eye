@@ -111,6 +111,10 @@ pub struct Hud {
     /// While booting: seconds since the boot began, and whether the
     /// camera, the headset's depth and the detector are up.
     pub boot: Option<(f32, [bool; 3])>,
+    /// Seconds since the acquisition inset froze, while it is up: the app
+    /// draws the image in [`crate::inset::RECT`], the HUD its frame and
+    /// caption.
+    pub inset: Option<f32>,
     small: grid::Glyphs,
     large: grid::Glyphs,
 }
@@ -520,6 +524,32 @@ impl Hud {
                 elapsed -= (l.chars().count() as f32 / typed.chars_per_second).max(0.15);
             }
             log.finish(ui);
+        }
+
+        // The acquisition inset's frame, brackets at its corners, and its
+        // caption typed out under it.
+        if let Some(elapsed) = self.inset {
+            let [x0, y0, x1, y1] = crate::inset::RECT;
+            let r = Rect::from_min_max(at(x0, y0), at(x1, y1));
+            let mut frame = Writer::new(ui, &mut self.small, small);
+            frame.line(r.left_top(), r.right_top(), 1.0, DIM);
+            frame.line(r.left_bottom(), r.right_bottom(), 1.0, DIM);
+            frame.line(r.left_top(), r.left_bottom(), 1.0, DIM);
+            frame.line(r.right_top(), r.right_bottom(), 1.0, DIM);
+            let arm = r.width() * 0.12;
+            for (corner, dx, dy) in [
+                (r.left_top(), 1.0, 1.0),
+                (r.right_top(), -1.0, 1.0),
+                (r.left_bottom(), 1.0, -1.0),
+                (r.right_bottom(), -1.0, -1.0),
+            ] {
+                frame.line(corner, corner + vec2(dx * arm, 0.0), 2.0, TEXT);
+                frame.line(corner, corner + vec2(0.0, dy * arm), 2.0, TEXT);
+            }
+            let caption = Typewriter::new("TARGET ACQUIRED");
+            let below = r.left_bottom() + vec2(0.0, frame.cell.y * 0.4);
+            frame.write(ui, below, caption.visible(elapsed), TEXT);
+            frame.finish(ui);
         }
 
         // Bottom centre: the state word.

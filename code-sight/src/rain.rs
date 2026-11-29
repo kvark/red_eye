@@ -47,6 +47,14 @@ impl Default for Style {
 }
 
 impl Style {
+    /// The angle a cell's height spans, in radians, when the camera image
+    /// of `camera` is covered by [`Style::grid`]'s cells: what sizes them
+    /// on surfaces at any distance.
+    pub fn cell_angle(&self, camera: &mar_core::projection::CameraModel) -> f32 {
+        let [_, rows] = self.grid(camera.size);
+        camera.size[1] as f32 / rows as f32 / camera.focal[1]
+    }
+
     /// Columns and rows over an image of `size` pixels.
     pub fn grid(&self, size: [u32; 2]) -> [u32; 2] {
         let cell = size[0] as f32 / self.columns as f32;
@@ -158,5 +166,16 @@ mod tests {
         assert_eq!(columns, 110);
         let cell = [1280.0 / columns as f32, 960.0 / rows as f32];
         assert!((cell[0] / cell[1] - style.aspect).abs() < 0.02, "{cell:?}");
+        // On a camera 1000 px across its focal length, a cell 960 / rows
+        // pixels tall spans that over 1000 radians.
+        let camera = mar_core::projection::CameraModel {
+            focal: [1000.0, 1000.0],
+            principal: [640.0, 480.0],
+            size: [1280, 960],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            position: [0.0; 3],
+        };
+        let angle = style.cell_angle(&camera);
+        assert!((angle - 960.0 / rows as f32 / 1000.0).abs() < 1e-6);
     }
 }

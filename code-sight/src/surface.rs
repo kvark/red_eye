@@ -2,10 +2,18 @@
 //! headset's depth, drawn for each eye from its own pose.
 //!
 //! The mesh holds still in the world between depth frames, and every glyph
-//! lies on the surface behind it, at its depth in both eyes. Each eye has a
+//! lies on the surface behind it, at its depth in both eyes, fixed to it in
+//! the world. Each eye has a
 //! mesh of its own, from the depth the headset sensed for that eye: it
 //! covers that eye's whole view, and around an object it opens where that
-//! eye sees past it, which the other eye's depth cannot show. Which glyph
+//! eye sees past it, which the other eye's depth cannot show.
+//!
+//! Each surface carries a grid of glyph cells on the plane of the world's
+//! axes it faces most: walls' columns run down, floors' and tables' towards
+//! the wearer ([`floor_flow`]). Cells are as big as a glyph's share of the
+//! view at their distance, in steps of two with a fade between, so the code
+//! keeps about one density on screen near or far, as the user asked, while
+//! it holds still in the world and foreshortens with the surface. Which glyph
 //! goes where is set in screen space: each spot of the mesh is projected
 //! into the camera's view from the head now, and the code's grid is that
 //! view's. So the code keeps one density on screen, near or far, flows down
@@ -14,7 +22,7 @@
 
 use blade_graphics as gpu;
 use mar_core::perception::environment::EnvironmentDepth;
-use mar_core::projection::{Pose, world_to_view};
+use mar_core::projection::{CameraModel, Pose, rotate, world_to_view};
 
 use crate::rain::{Style, shader_source};
 
@@ -26,6 +34,23 @@ pub const STEP: u32 = 2;
 /// before it is a gap between things: an object's edge against what is
 /// behind it, left open rather than skinned over.
 pub const GAP: f32 = 1.15;
+
+/// The smallest glyph cell, in metres tall: cells double from it with
+/// distance.
+const SMALLEST_CELL: f32 = 0.005;
+
+/// Which way floors' and tables' code runs, as a level direction `[x, z]`:
+/// towards the wearer, along whichever of the world's level axes is
+/// nearest the way the head faces. Snapped to an axis, it stays put until
+/// the wearer turns past halfway to the next.
+pub fn floor_flow(head: &Pose) -> [f32; 2] {
+    let ahead = rotate(head.orientation, [0.0, 0.0, -1.0]);
+    if ahead[0].abs() > ahead[2].abs() {
+        [-ahead[0].signum(), 0.0]
+    } else {
+        [0.0, -ahead[2].signum()]
+    }
+}
 
 /// The headset's depth as grids of points for [`SurfacePass`], one per eye
 /// (left, then right): every `step`th pixel of each layer, its place in the
@@ -58,6 +83,8 @@ struct Params {
     view: [[f32; 4]; 3],
     fov: [f32; 4],
     image: [[f32; 4]; 3],
+    origin: [f32; 4],
+    flow: [f32; 4],
     grid: [f32; 4],
     head: [f32; 4],
     trail: [f32; 4],
@@ -151,10 +178,9 @@ impl SurfacePass {
     }
 
     /// Draw for eye `index` (its grid, or the last one there is) at `eye`
-    /// with the frustum `fov` (`[left, right, up, down]` angles in radians).
-    /// `image` takes the world to the camera image as seen from the head now
-    /// (`CameraModel::image_from_world`), an image of `image_size` pixels;
-    /// `luma` is that image.
+    /// with the frustum `fov` (`[left, right, up, down]` angles in radians),
+    /// the head at `head`. `luma` is the latest image of `camera`, which the
+    /// code reads the scene from.
     pub fn draw(
         &self,
         pass: &mut gpu::RenderCommandEncoder,
@@ -162,8 +188,8 @@ impl SurfacePass {
         index: usize,
         eye: &Pose,
         fov: [f32; 4],
-        image: [[f32; 4]; 3],
-        image_size: [u32; 2],
+        head: &Pose,
+        camera: &CameraModel,
         style: &Style,
         time: f32,
         linear_target: bool,
@@ -171,7 +197,9 @@ impl SurfacePass {
         if !self.ready() {
             return;
         }
-        let [columns, rows] = style.grid(image_size);
+        let [columns, rows] = style.grid(camera.size);
+        let [fx, fz] = floor_flow(head);
+        let at = head.position;
         let layer = index.min(self.layers - 1);
         let first = layer as u32 * self.size[0] * self.size[1];
         let mut pc = pass.with(&self.pipeline);
@@ -181,7 +209,9 @@ impl SurfacePass {
                 params: Params {
                     view: world_to_view(eye),
                     fov: fov.map(f32::tan),
-                    image,
+                    image: camera.image_from_world(head),
+                    origin: [at[0], at[1], at[2], style.cell_angle(camera)],
+                    flow: [fx, fz, style.aspect, SMALLEST_CELL],
                     grid: [
                         columns as f32,
                         rows as f32,
@@ -218,6 +248,24 @@ mod tests {
     use super::*;
     use mar_core::perception::environment::DepthView;
     use std::f32::consts::FRAC_PI_4;
+
+    #[test]
+    fn floors_flow_towards_the_wearer_along_an_axis() {
+        let facing = |degrees: f32| {
+            let half = degrees.to_radians() * 0.5;
+            Pose {
+                orientation: [0.0, half.sin(), 0.0, half.cos()],
+                position: [0.0, 1.6, 0.0],
+            }
+        };
+        // Facing -z: the floor's code runs towards +z, back at the wearer.
+        assert_eq!(floor_flow(&facing(0.0)), [0.0, 1.0]);
+        // Turned a little: still the same axis.
+        assert_eq!(floor_flow(&facing(30.0)), [0.0, 1.0]);
+        // Turned left past halfway (to face -x): along +x.
+        assert_eq!(floor_flow(&facing(60.0)), [1.0, 0.0]);
+        assert_eq!(floor_flow(&facing(180.0)), [0.0, -1.0]);
+    }
 
     /// The stored value of a surface `z` metres ahead, near plane 0.1,
     /// infinite far plane.

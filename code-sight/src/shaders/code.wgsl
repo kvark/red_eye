@@ -68,71 +68,96 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(high, low, c <= vec3<f32>(0.04045));
 }
 
-// The code at `uv`, a spot in the camera image's normalised coordinates
-// (past its edges too): premultiplied colour. The grid is the image's, so
-// cells keep their size on screen wherever the spot is in the world.
-fn code_at(uv: vec2<f32>) -> vec4<f32> {
-    let seen = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
-    let size = params.grid.xy;
+// The scene around `centre`, a spot in the camera image's normalised
+// coordinates, read `step` apart: how strong an edge it is on, and how
+// light it is. Nothing past the image's edges.
+fn scene_at(centre: vec2<f32>, step: vec2<f32>) -> vec2<f32> {
+    if any(centre < vec2<f32>(0.0)) || any(centre > vec2<f32>(1.0)) {
+        return vec2<f32>(0.0);
+    }
+    let c = textureSampleLevel(luma_texture, luma_sampler, centre, 0.0).r;
+    let dx = textureSampleLevel(luma_texture, luma_sampler, centre + vec2<f32>(step.x, 0.0), 0.0).r
+        - textureSampleLevel(luma_texture, luma_sampler, centre - vec2<f32>(step.x, 0.0), 0.0).r;
+    let dy = textureSampleLevel(luma_texture, luma_sampler, centre + vec2<f32>(0.0, step.y), 0.0).r
+        - textureSampleLevel(luma_texture, luma_sampler, centre - vec2<f32>(0.0, step.y), 0.0).r;
+    return vec2<f32>(smoothstep(0.04, 0.25, length(vec2<f32>(dx, dy))), smoothstep(0.1, 0.8, c));
+}
+
+// The code at `at`, a spot in a grid of cells (one unit a cell, rows
+// counting down the flow), in display-referred premultiplied colour.
+// `seed` sets one grid apart from another; drops come round again every
+// so many rows, so a grid can run on without end; `scene` is the edge and
+// light under the cell, as `scene_at` reads them.
+fn code_cells(at: vec2<f32>, seed: u32, scene: vec2<f32>) -> vec4<f32> {
     let t = params.grid.z;
-    let at = uv * size;
-    // Signed cells, hashed by their bits: the grid runs past the image.
-    let cell = bitcast<vec2<u32>>(vec2<i32>(floor(at)));
+    let whole = vec2<i32>(floor(at));
+    // Signed cells, hashed by their bits, with the grid's seed mixed in.
+    let cell = bitcast<vec2<u32>>(whole) ^ vec2<u32>(seed * 0x9e3779b9u, seed * 0x85ebca6bu);
     let local = fract(at);
-    // Rows counted from half an image above it, over twice its height.
-    let row = floor(at.y) + 0.5 * size.y;
-    let rows = 2.0 * size.y;
+    let row = f32(whole.y);
 
     // Two drops a column, each with its speed (rows a second), trail and
-    // gap.
+    // gap, coming round every `period` rows.
     var trail = 0.0;
     var head = 0.0;
     for (var k = 0u; k < 2u; k = k + 1u) {
         let speed = 5.0 + 13.0 * hash(vec3<u32>(cell.x, k, 1u));
         let length = 6.0 + 18.0 * hash(vec3<u32>(cell.x, k, 2u));
-        let period = rows + length + rows * hash(vec3<u32>(cell.x, k, 3u));
+        let period = 60.0 + length + 60.0 * hash(vec3<u32>(cell.x, k, 3u));
         let front = fract(t * speed / period + hash(vec3<u32>(cell.x, k, 4u))) * period;
-        let behind = front - row;
-        if behind >= 0.0 && behind < length {
+        var behind = front - (row - floor(row / period) * period);
+        if behind < 0.0 {
+            behind = behind + period;
+        }
+        if behind < length {
             trail = max(trail, 1.0 - behind / length);
         }
-        if behind >= 0.0 && behind < 1.0 {
+        if behind < 1.0 {
             head = 1.0;
         }
     }
 
-    // The scene at the cell's scale, where the camera sees it: its light,
-    // and its edges.
-    var edge = 0.0;
-    var light = 0.0;
-    if seen {
-        let step = 1.0 / size;
-        let centre = (floor(at) + 0.5) * step;
-        let c = textureSampleLevel(luma_texture, luma_sampler, centre, 0.0).r;
-        let dx = textureSampleLevel(luma_texture, luma_sampler, centre + vec2<f32>(step.x, 0.0), 0.0).r
-            - textureSampleLevel(luma_texture, luma_sampler, centre - vec2<f32>(step.x, 0.0), 0.0).r;
-        let dy = textureSampleLevel(luma_texture, luma_sampler, centre + vec2<f32>(0.0, step.y), 0.0).r
-            - textureSampleLevel(luma_texture, luma_sampler, centre - vec2<f32>(0.0, step.y), 0.0).r;
-        edge = smoothstep(0.04, 0.25, length(vec2<f32>(dx, dy)));
-        light = smoothstep(0.1, 0.8, c);
-    }
-
     // Rain shows the scene: faint over flat dark, full over edges and
     // light. Edges also stand as code of their own, flickering slowly.
+    let edge = scene.x;
+    let light = scene.y;
     let rain = trail * (0.12 + 0.88 * max(edge, 0.6 * light));
     let standing = params.head.a * edge * (0.5 + 0.5 * hash(vec3<u32>(cell, u32(t * 3.0))));
+    let strength = max(rain, standing);
+    let lead = head * (0.4 + 0.6 * max(edge, light));
+    // Most cells show nothing at any moment: skip their strokes, the
+    // dearest part.
+    if strength + lead <= 0.0 {
+        return vec4<f32>(0.0);
+    }
 
     // Each cell's glyph changes at its own pace.
     let flips = 1.0 + 6.0 * hash(vec3<u32>(cell, 5u));
     let id = hash_u(vec3<u32>(cell, u32(t * flips)));
     let ink = glyph(local, id);
 
-    let body = ink * max(rain, standing);
-    let tip = ink * head * (0.4 + 0.6 * max(edge, light));
-    var rgb = params.trail.rgb * body + params.head.rgb * tip;
+    let body = ink * strength;
+    let tip = ink * lead;
+    let rgb = params.trail.rgb * body + params.head.rgb * tip;
+    return vec4<f32>(rgb, clamp(body + tip, 0.0, 1.0));
+}
+
+// Code as `code_cells` makes it, ready for the target: encoded for it,
+// and at the style's opacity.
+fn finish(code: vec4<f32>) -> vec4<f32> {
+    var rgb = code.rgb;
     if params.grid.w > 0.5 {
         rgb = srgb_to_linear(rgb);
     }
-    let alpha = clamp(body + tip, 0.0, 1.0) * params.trail.a;
-    return vec4<f32>(rgb * params.trail.a, alpha);
+    return vec4<f32>(rgb, code.a) * params.trail.a;
+}
+
+// The code at `uv`, a spot in the camera image's normalised coordinates
+// (past its edges too), on the image's own grid: cells keep their size on
+// screen wherever the spot is.
+fn code_at(uv: vec2<f32>) -> vec4<f32> {
+    let size = params.grid.xy;
+    let at = uv * size;
+    let scene = scene_at((floor(at) + 0.5) / size, 1.0 / size);
+    return finish(code_cells(at, 0u, scene));
 }

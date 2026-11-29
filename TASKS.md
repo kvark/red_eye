@@ -370,11 +370,18 @@ The plan, as it was:
   own mesh, from the depth layer sensed for that eye. It covers that eye's
   whole view, and opens around objects where that eye sees past them. Triangles that
   span a jump in depth (over 15%) are left open, so objects stand apart
-  from what is behind them. The glyph grid is in screen space: each spot
-  of the mesh is projected into the camera's view from the head now. Code
-  keeps one density on screen, near or far, both eyes agree on it, and it
-  wraps over surfaces, foreshortened as they turn away. Until depth
-  arrives, the code is drawn on one plane (`rain.rs`).
+  from what is behind them.
+- The glyphs are fixed to the surfaces. Each surface carries a grid of
+  cells on the plane of the world's axes it faces most: walls' columns run
+  down, floors' and tables' towards the wearer (snapped to an axis). Cells
+  are as big as a glyph's share of the view at their distance, in steps of
+  two with a fade between, so the code keeps one density on screen near or
+  far (GPU test: 0.82 vs 0.84 fineness at 1 m and 4 m). It holds still in
+  the world as the head moves (GPU test: shifts by the wall's parallax
+  exactly), and foreshortens as a surface turns away. Cells under a few
+  pixels across fade out. Until depth arrives, the code is drawn on one
+  plane (`rain.rs`). 72 Hz on the Quest: the second step of cell sizes is
+  drawn only across the fade, and empty cells skip their strokes.
 - The glyphs are our own: each is three to six strokes picked from a dozen
   in its cell (bars, half-height uprights, slants), changing at their own
   pace. No font, glyph set or footage from the film.
@@ -382,8 +389,11 @@ The plan, as it was:
   that it is green and follows the scene.
 
 Next:
-- See it worn: whether the code reads as on the surfaces, and how it holds
-  as the head turns (the grid follows the head, the mesh the world).
+- See it worn: whether the code reads as on the surfaces; the seams where
+  a curved object's facing crosses from one axis to the next; floors'
+  flow snapping when the wearer turns past 45 degrees.
+- The mesh is rebuilt on the display thread (1.6 ms a frame): move it to
+  a worker, or the GPU.
 - People and objects as code: the detector and depth (RedEye's outline cut)
   give silhouettes to fill with dense, bright code, and outlines to trace.
 - A boot of its own (the view filling with code), built on RedEye's

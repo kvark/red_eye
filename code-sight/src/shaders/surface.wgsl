@@ -4,10 +4,14 @@
 // own side: it covers that eye's whole view, and opens around objects
 // where that eye sees past them.
 //
-// Where a glyph falls on the mesh is set from the camera's view with the
-// head where it is now: cells keep their size on screen, near or far, both
-// eyes agree on them, and the code reads as painted on whatever it lands
-// on. `code.wgsl` makes the code.
+// The glyphs are fixed to the surfaces: each surface carries a grid of
+// cells in the world, on the plane of the world's axes it faces most.
+// Walls' columns run down; floors' and tables' run towards the wearer. The
+// cells are as big as a glyph's share of the view at their distance, in
+// steps of two, faded across from one step to the next: glyphs keep about
+// one size on screen near or far, both eyes see the same ones, they hold
+// still in the world as the head turns, and they foreshorten as a surface
+// turns away, as if painted on it. `code.wgsl` makes the code.
 
 struct Params {
     // World to eye: the rows of a rigid 3x4 transform.
@@ -21,6 +25,13 @@ struct Params {
     image_x: vec4<f32>,
     image_y: vec4<f32>,
     image_z: vec4<f32>,
+    // The head's position (xyz), which sizes the cells; and the angle a
+    // cell's height spans on screen (w, radians).
+    origin: vec4<f32>,
+    // The way floors' code flows, a level direction (xz in the world), and
+    // the cells' width over their height (z), and the smallest cell, in
+    // metres (w).
+    flow: vec4<f32>,
     // Columns, rows, time (s), linear-target flag.
     grid: vec4<f32>,
     // A drop's head colour (rgb), how strongly edges stand as code (a).
@@ -89,13 +100,68 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOutput {
     return out;
 }
 
+// Where a point of the world shows in the camera image.
+fn image_uv(world: vec3<f32>) -> vec2<f32> {
+    let p = vec4<f32>(world, 1.0);
+    let s = max(dot(params.image_z, p), 1e-4);
+    return vec2<f32>(dot(params.image_x, p), dot(params.image_y, p)) / s;
+}
+
+// The code on one step of cell sizes: cells `size` metres tall, on the
+// plane whose coordinates at the fragment are `plane`, along its axes
+// `axis_u` and `axis_v` in the world, which run `crowd` metres a pixel.
+fn code_on(world: vec3<f32>, plane: vec2<f32>, axis_u: vec3<f32>, axis_v: vec3<f32>, seed: u32, size: f32, crowd: vec2<f32>) -> vec4<f32> {
+    let cell = vec2<f32>(size * params.flow.z, size);
+    let at = plane / cell;
+    // The scene under the cell's middle, as the camera sees it.
+    let middle = (floor(at) + 0.5) * cell - plane;
+    let centre = world + axis_u * middle.x + axis_v * middle.y;
+    let scene = scene_at(image_uv(centre), 1.0 / params.grid.xy);
+    // Where a cell would be under a few pixels across, it fades out: a
+    // surface seen edge on, or a seam between planes.
+    let pixels = cell / max(crowd, vec2<f32>(1e-6));
+    let legible = smoothstep(3.0, 6.0, min(pixels.x, pixels.y));
+    return code_cells(at, seed, scene) * legible;
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let p = vec4<f32>(in.world, 1.0);
-    let s = dot(params.image_z, p);
-    if s <= 0.0 {
-        discard;
+    let p = in.world;
+    // The surface's facing, from how the position changes across pixels,
+    // and so the plane its grid lies on: derivatives first, in uniform
+    // control flow.
+    let dx = dpdx(p);
+    let dy = dpdy(p);
+    let n = abs(cross(dx, dy));
+    let flow = vec3<f32>(params.flow.x, 0.0, params.flow.y);
+    let side = vec3<f32>(params.flow.y, 0.0, -params.flow.x);
+    let lying = n.y >= n.x && n.y >= n.z;
+    let facing_x = !lying && n.x >= n.z;
+    // Each plane's axes in the world: across, and down the flow.
+    let axis_u = select(select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), facing_x), side, lying);
+    let axis_v = select(vec3<f32>(0.0, -1.0, 0.0), flow, lying);
+    let seed = select(select(3u, 2u, facing_x), 1u, lying);
+    let plane = vec2<f32>(dot(p, axis_u), dot(p, axis_v));
+    // Metres a pixel along the plane's axes.
+    let crowd = vec2<f32>(
+        max(abs(dot(dx, axis_u)), abs(dot(dy, axis_u))),
+        max(abs(dot(dx, axis_v)), abs(dot(dy, axis_v))),
+    );
+    // A cell spans the same angle at any distance, in steps of two.
+    let distance = max(length(p - params.origin.xyz), 0.1);
+    let steps = log2(distance * params.origin.w / params.flow.w);
+    let low = floor(steps);
+    let mixing = smoothstep(0.3, 0.7, steps - low);
+    let size = params.flow.w * exp2(low);
+    // Each step only where it shows: both only across the fade between.
+    var code = vec4<f32>(0.0);
+    if mixing < 1.0 {
+        let near = code_on(p, plane, axis_u, axis_v, seed + 4u * u32(low + 32.0), size, crowd);
+        code = code + near * (1.0 - mixing);
     }
-    let uv = vec2<f32>(dot(params.image_x, p), dot(params.image_y, p)) / s;
-    return code_at(uv);
+    if mixing > 0.0 {
+        let far = code_on(p, plane, axis_u, axis_v, seed + 4u * u32(low + 33.0), 2.0 * size, crowd);
+        code = code + far * mixing;
+    }
+    return finish(code);
 }

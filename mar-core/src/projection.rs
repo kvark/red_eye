@@ -64,6 +64,22 @@ pub fn world_to_view(pose: &Pose) -> [[f32; 4]; 3] {
     })
 }
 
+/// The rows of the rigid map from a pose's own frame into its parent's:
+/// the inverse of [`world_to_view`]. A point `p` of the pose's frame is at
+/// `row · [p, 1]` along each of the parent's axes.
+pub fn view_to_world(pose: &Pose) -> [[f32; 4]; 3] {
+    let columns = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        .map(|axis| rotate(pose.orientation, axis));
+    [0, 1, 2].map(|r| {
+        [
+            columns[0][r],
+            columns[1][r],
+            columns[2][r],
+            pose.position[r],
+        ]
+    })
+}
+
 /// A rigid pose: orientation and position, of something in a parent frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pose {
@@ -454,6 +470,21 @@ mod tests {
             );
             assert!((s - depth).abs() < 1e-4);
         }
+        // The pose's own frame to the world and back, as rows.
+        let there = view_to_world(&head);
+        let back = world_to_view(&head);
+        let apply = |rows: &[[f32; 4]; 3], p: Vec3| {
+            rows.map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3])
+        };
+        let p = [0.3, -0.2, -1.5];
+        let world = apply(&there, p);
+        let expected = head.apply(p);
+        assert!(
+            (0..3).all(|i| (world[i] - expected[i]).abs() < 1e-5),
+            "{world:?} {expected:?}"
+        );
+        let again = apply(&back, world);
+        assert!((0..3).all(|i| (again[i] - p[i]).abs() < 1e-5), "{again:?}");
         // A ray and its projection agree.
         let uv = [0.3, 0.7];
         let r = camera.ray(uv);

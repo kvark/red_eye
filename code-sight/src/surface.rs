@@ -2,33 +2,29 @@
 //! headset's depth, drawn for each eye from its own pose.
 //!
 //! The mesh holds still in the world between depth frames, and every glyph
-//! lies on the surface behind it, at its depth in both eyes, fixed to it in
-//! the world. Each eye has a
+//! lies on the surface behind it, at its depth in both eyes. Each eye has a
 //! mesh of its own, from the depth the headset sensed for that eye: it
 //! covers that eye's whole view, and around an object it opens where that
-//! eye sees past it, which the other eye's depth cannot show.
+//! eye sees past it, which the other eye's depth cannot show. The GPU makes
+//! the mesh from the depth as stored, a point for every depth pixel, so
+//! none of it costs the display thread.
 //!
 //! Each surface carries a grid of glyph cells on the plane of the world's
 //! axes it faces most: walls' columns run down, floors' and tables' towards
 //! the wearer ([`floor_flow`]). Cells are as big as a glyph's share of the
 //! view at their distance, in steps of two with a fade between, so the code
-//! keeps about one density on screen near or far, as the user asked, while
-//! it holds still in the world and foreshortens with the surface. Which glyph
-//! goes where is set in screen space: each spot of the mesh is projected
-//! into the camera's view from the head now, and the code's grid is that
-//! view's. So the code keeps one density on screen, near or far, flows down
-//! the view, and wraps over whatever it lands on, foreshortened as the
-//! surface turns away.
+//! keeps about one density on screen near or far, while it holds still in
+//! the world and foreshortens with the surface.
 
 use blade_graphics as gpu;
 use mar_core::perception::environment::EnvironmentDepth;
-use mar_core::projection::{CameraModel, Pose, rotate, world_to_view};
+use mar_core::projection::{CameraModel, Pose, rotate, view_to_world, world_to_view};
 
 use crate::rain::{Style, shader_source};
 
-/// Depth pixels between the mesh's points: every other one of the 160²
-/// grid is detail enough under glyphs, and keeps the mesh small.
-pub const STEP: u32 = 2;
+/// Depth pixels between the mesh's points: all of the 160² grid, which
+/// costs the GPU little and keeps objects' edges as sharp as the depth.
+pub const STEP: u32 = 1;
 
 /// The most two corners of a triangle may differ in depth, as a ratio,
 /// before it is a gap between things: an object's edge against what is
@@ -52,31 +48,6 @@ pub fn floor_flow(head: &Pose) -> [f32; 2] {
     }
 }
 
-/// The headset's depth as grids of points for [`SurfacePass`], one per eye
-/// (left, then right): every `step`th pixel of each layer, its place in the
-/// world and its depth ahead of the view, all zero where nothing was
-/// sensed. Returns the points layer by layer and row by row, and each
-/// grid's columns and rows.
-pub fn grid(depth: &EnvironmentDepth, step: u32) -> (Vec<[f32; 4]>, [u32; 2]) {
-    let step = step.max(1);
-    let [w, h] = depth.size;
-    let columns = w.div_ceil(step);
-    let rows = h.div_ceil(step);
-    let layers = depth.views.len();
-    let mut points = Vec::with_capacity((columns * rows) as usize * layers);
-    for layer in 0..layers {
-        for y in (0..h).step_by(step as usize) {
-            for x in (0..w).step_by(step as usize) {
-                points.push(match depth.point(layer, x, y) {
-                    Some((p, z)) => [p[0], p[1], p[2], z],
-                    None => [0.0; 4],
-                });
-            }
-        }
-    }
-    (points, [columns, rows])
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
@@ -88,24 +59,36 @@ struct Params {
     grid: [f32; 4],
     head: [f32; 4],
     trail: [f32; 4],
+    depth_view: [[f32; 4]; 3],
+    depth_fov: [f32; 4],
+    depth_size: [f32; 4],
     mesh: [f32; 4],
+    layer: [u32; 4],
 }
 
 #[derive(blade_macros::ShaderData)]
 struct Data {
     params: Params,
-    points: gpu::BufferPiece,
+    depth: gpu::BufferPiece,
     luma_texture: gpu::TextureView,
     luma_sampler: gpu::Sampler,
+}
+
+/// What is known of the depth uploaded: its size, views and planes.
+#[derive(Clone, Debug)]
+struct Uploaded {
+    size: [u32; 2],
+    views: Vec<mar_core::perception::environment::DepthView>,
+    near: f32,
+    far: f32,
 }
 
 pub struct SurfacePass {
     pipeline: gpu::RenderPipeline,
     buffer: gpu::Buffer,
-    /// Points the buffer has room for; each grid it holds, and how many.
+    /// Values the buffer has room for.
     capacity: usize,
-    size: [u32; 2],
-    layers: usize,
+    uploaded: Option<Uploaded>,
 }
 
 impl SurfacePass {
@@ -135,52 +118,57 @@ impl SurfacePass {
             pipeline,
             buffer: Self::create_buffer(context, 1),
             capacity: 1,
-            size: [0, 0],
-            layers: 0,
+            uploaded: None,
         }
     }
 
-    fn create_buffer(context: &gpu::Context, points: usize) -> gpu::Buffer {
+    fn create_buffer(context: &gpu::Context, values: usize) -> gpu::Buffer {
         context.create_buffer(gpu::BufferDesc {
-            name: "surface-code",
-            size: (points * std::mem::size_of::<[f32; 4]>()) as u64,
+            name: "surface-depth",
+            size: (values * std::mem::size_of::<f32>()) as u64,
             memory: gpu::Memory::Shared,
         })
     }
 
     /// Whether there is a mesh to draw.
     pub fn ready(&self) -> bool {
-        self.size[0] >= 2 && self.size[1] >= 2 && self.layers > 0
+        self.uploaded.is_some()
     }
 
-    /// Take new grids of points, one or more of `size` each, as [`grid`]
-    /// makes them. Call once the previous submission that read the buffer
-    /// is done.
-    pub fn upload(&mut self, context: &gpu::Context, points: &[[f32; 4]], size: [u32; 2]) {
-        let per_grid = (size[0] * size[1]) as usize;
-        assert!(per_grid > 0 && points.len().is_multiple_of(per_grid));
-        self.layers = points.len() / per_grid;
-        if points.len() > self.capacity {
+    /// Take a new frame of the headset's depth, as it stores it: the mesh is
+    /// made from it on the GPU. Call once the previous submission that read
+    /// the buffer is done.
+    pub fn upload(&mut self, context: &gpu::Context, depth: &EnvironmentDepth) {
+        let [w, h] = depth.size;
+        if w < 2 || h < 2 || depth.raw.is_empty() {
+            return;
+        }
+        if depth.raw.len() > self.capacity {
             context.destroy_buffer(self.buffer);
-            self.capacity = points.len().next_power_of_two();
+            self.capacity = depth.raw.len().next_power_of_two();
             self.buffer = Self::create_buffer(context, self.capacity);
         }
-        let bytes: &[u8] = bytemuck::cast_slice(points);
+        let bytes: &[u8] = bytemuck::cast_slice(&depth.raw);
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.buffer.data(), bytes.len());
         }
         context.sync_buffer(
             self.buffer.into(),
-            bytes.len().max(1) as u64,
+            bytes.len() as u64,
             gpu::BufferTarget::Data,
         );
-        self.size = size;
+        self.uploaded = Some(Uploaded {
+            size: depth.size,
+            views: depth.views.to_vec(),
+            near: depth.near,
+            far: depth.far,
+        });
     }
 
-    /// Draw for eye `index` (its grid, or the last one there is) at `eye`
-    /// with the frustum `fov` (`[left, right, up, down]` angles in radians),
-    /// the head at `head`. `luma` is the latest image of `camera`, which the
-    /// code reads the scene from.
+    /// Draw for eye `index` (its depth layer, or the last one there is) at
+    /// `eye` with the frustum `fov` (`[left, right, up, down]` angles in
+    /// radians), the head at `head`. `luma` is the latest image of
+    /// `camera`, which the code reads the scene from.
     pub fn draw(
         &self,
         pass: &mut gpu::RenderCommandEncoder,
@@ -194,14 +182,22 @@ impl SurfacePass {
         time: f32,
         linear_target: bool,
     ) {
-        if !self.ready() {
+        let Some(ref depth) = self.uploaded else {
             return;
-        }
-        let [columns, rows] = style.grid(camera.size);
+        };
+        let layer = index.min(depth.views.len() - 1);
+        let view = &depth.views[layer];
+        let [w, h] = depth.size;
+        let columns = (w - 1) / STEP + 1;
+        let rows = (h - 1) / STEP + 1;
+        let [grid_columns, grid_rows] = style.grid(camera.size);
         let [fx, fz] = floor_flow(head);
         let at = head.position;
-        let layer = index.min(self.layers - 1);
-        let first = layer as u32 * self.size[0] * self.size[1];
+        let far = if depth.far.is_finite() {
+            depth.far
+        } else {
+            0.0
+        };
         let mut pc = pass.with(&self.pipeline);
         pc.bind(
             0,
@@ -213,8 +209,8 @@ impl SurfacePass {
                     origin: [at[0], at[1], at[2], style.cell_angle(camera)],
                     flow: [fx, fz, style.aspect, SMALLEST_CELL],
                     grid: [
-                        columns as f32,
-                        rows as f32,
+                        grid_columns as f32,
+                        grid_rows as f32,
                         time,
                         if linear_target { 1.0 } else { 0.0 },
                     ],
@@ -225,15 +221,18 @@ impl SurfacePass {
                         style.trail[2],
                         style.opacity,
                     ],
-                    mesh: [self.size[0] as f32, self.size[1] as f32, GAP, first as f32],
+                    depth_view: view_to_world(&view.pose),
+                    depth_fov: view.fov.map(f32::tan),
+                    depth_size: [w as f32, h as f32, depth.near, far],
+                    mesh: [columns as f32, rows as f32, STEP as f32, GAP],
+                    layer: [layer as u32 * w * h, 0, 0, 0],
                 },
-                points: self.buffer.into(),
+                depth: self.buffer.into(),
                 luma_texture: luma.0,
                 luma_sampler: luma.1,
             },
         );
-        let cells = (self.size[0] - 1) * (self.size[1] - 1);
-        pc.draw(0, cells * 6, 0, 1);
+        pc.draw(0, (columns - 1) * (rows - 1) * 6, 0, 1);
     }
 
     pub fn destroy(self, context: &gpu::Context) {
@@ -246,8 +245,6 @@ impl SurfacePass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mar_core::perception::environment::DepthView;
-    use std::f32::consts::FRAC_PI_4;
 
     #[test]
     fn floors_flow_towards_the_wearer_along_an_axis() {
@@ -265,56 +262,5 @@ mod tests {
         // Turned left past halfway (to face -x): along +x.
         assert_eq!(floor_flow(&facing(60.0)), [1.0, 0.0]);
         assert_eq!(floor_flow(&facing(180.0)), [0.0, -1.0]);
-    }
-
-    /// The stored value of a surface `z` metres ahead, near plane 0.1,
-    /// infinite far plane.
-    fn store(z: f32) -> f32 {
-        0.5 * (2.0 - 0.2 / z)
-    }
-
-    #[test]
-    fn the_grid_puts_points_on_the_sensed_surface() {
-        let view = DepthView {
-            pose: Pose {
-                orientation: [0.0, 0.0, 0.0, 1.0],
-                position: [0.0, 1.6, 0.0],
-            },
-            fov: [-FRAC_PI_4, FRAC_PI_4, FRAC_PI_4, -FRAC_PI_4],
-        };
-        // A wall 3 m ahead, with nothing sensed in the left eye's first row,
-        // and the right eye's view 6 cm to the right.
-        let mut raw = vec![store(3.0); 2 * 16 * 16];
-        raw[..16].fill(1.0);
-        let right = DepthView {
-            pose: Pose {
-                position: [0.06, 1.6, 0.0],
-                ..view.pose
-            },
-            ..view
-        };
-        let depth = EnvironmentDepth {
-            size: [16, 16],
-            raw,
-            views: [view, right],
-            near: 0.1,
-            far: f32::INFINITY,
-        };
-        let (points, size) = grid(&depth, 2);
-        assert_eq!(size, [8, 8]);
-        assert_eq!(points.len(), 2 * 64);
-        assert!(points[..8].iter().all(|p| *p == [0.0; 4]), "unsensed");
-        for p in &points[8..] {
-            assert!(
-                (p[2] + 3.0).abs() < 1e-3 && (p[3] - 3.0).abs() < 1e-3,
-                "{p:?}"
-            );
-        }
-        // Each eye's grid is from its own view: the same pixel, 6 cm over.
-        let (left, right) = (points[64 - 1], points[2 * 64 - 1]);
-        assert!(
-            (right[0] - left[0] - 0.06).abs() < 1e-3,
-            "{left:?} {right:?}"
-        );
     }
 }

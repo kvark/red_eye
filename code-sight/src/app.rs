@@ -9,7 +9,7 @@ use mar_shell::{CAPTURE_SIZE, Config, EyeView, Senses, Vision};
 
 use crate::look;
 use crate::rain::{RainPass, Style};
-use crate::surface::{self, SurfacePass};
+use crate::surface::SurfacePass;
 
 pub struct CodeSight {
     /// Holds the camera's latest image, which the code is read from.
@@ -65,12 +65,11 @@ impl Vision for CodeSight {
             self.camera.upload(context, encoder, frame);
             self.seen = true;
         }
-        // The room's surfaces, a mesh for each eye from its own depth.
+        // The room's surfaces: the GPU meshes each eye's own depth.
         if senses.environment_changed
             && let Some((depth, _)) = senses.environment
         {
-            let (points, size) = surface::grid(depth, surface::STEP);
-            self.surface.upload(context, &points, size);
+            self.surface.upload(context, depth);
         }
     }
 

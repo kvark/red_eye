@@ -6,8 +6,11 @@
 
 use blade_graphics as gpu;
 use code_sight::rain::{RainPass, Style};
+use code_sight::surface::SurfacePass;
 use mar_core::frame::{Eye, Frame};
 use mar_core::grade::Grade;
+use mar_core::perception::environment::{DepthView, EnvironmentDepth};
+use mar_core::projection::{CameraModel, Pose};
 use mar_core::render::{GradePass, Overlay, Placement};
 
 /// The rain over a frame, as the app draws it: the frame uploaded for the
@@ -33,6 +36,15 @@ impl Overlay for Rain<'_> {
     fn submitted(&mut self, _: &gpu::SyncPoint) {}
 }
 
+/// A grade that shows the frame as black, so only the code lights anything.
+fn black() -> Grade {
+    let mut black = Grade::t1();
+    black.lift = 0.0;
+    black.black = 1.0;
+    black.white = 1.0;
+    black
+}
+
 /// Code is green, and shows the scene: more of it lights up along a bright
 /// square's edges than over the flat dark around it.
 #[test]
@@ -50,11 +62,7 @@ fn the_code_is_green_and_follows_the_scene() {
     let format = gpu::TextureFormat::Rgba8Unorm;
     let pass = RainPass::new(&context, format);
     let mut camera = GradePass::new(&context, format, [w, h]);
-    // A black grade under the code, so only the code lights anything.
-    let mut black = Grade::t1();
-    black.lift = 0.0;
-    black.black = 1.0;
-    black.white = 1.0;
+    let black = black();
     let (mut edge_lit, mut flat_lit, mut edge_n, mut flat_n) = (0u32, 0u32, 0u32, 0u32);
     for time in [0.3f32, 1.1, 2.7, 4.2] {
         let mut overlay = Rain {
@@ -112,113 +120,144 @@ fn the_code_is_green_and_follows_the_scene() {
     pass.destroy(&context);
 }
 
-/// The code on a surface: drawn on a plane two metres ahead where the
-/// headset sensed it, and nowhere it sensed nothing; each eye from its own
-/// grid.
-#[test]
-#[ignore = "requires a working GPU context"]
-fn the_code_lies_on_sensed_surfaces() {
-    use code_sight::surface::SurfacePass;
-    use mar_core::projection::{CameraModel, Pose};
-
-    struct Surface<'a> {
-        pass: &'a mut SurfacePass,
-        camera: &'a mut GradePass,
-        frame: &'a Frame,
-        model: CameraModel,
-        points: Vec<[f32; 4]>,
-        size: [u32; 2],
-        index: usize,
-        time: f32,
+/// The headset's depth of a wall `distance` metres ahead of the origin,
+/// facing it, for both eyes from the origin, 90 degrees across: sensed in
+/// layer `l` only where `sensed(l, u)` says, `u` across the image.
+fn wall_depth(distance: f32, sensed: impl Fn(usize, f32) -> bool) -> EnvironmentDepth {
+    let quarter = std::f32::consts::FRAC_PI_4;
+    let view = DepthView {
+        pose: Pose::IDENTITY,
+        fov: [-quarter, quarter, quarter, -quarter],
+    };
+    let (w, h) = (64usize, 64usize);
+    // Stored as an OpenGL depth buffer with near 0.1 and no far plane.
+    let stored = 1.0 - 0.1 / distance;
+    let raw = (0..2 * w * h)
+        .map(|i| {
+            let (layer, x) = (i / (w * h), i % w);
+            let u = (x as f32 + 0.5) / w as f32;
+            if sensed(layer, u) { stored } else { 1.0 }
+        })
+        .collect();
+    EnvironmentDepth {
+        size: [w as u32, h as u32],
+        raw,
+        views: [view; 2],
+        near: 0.1,
+        far: f32::INFINITY,
     }
-    impl Overlay for Surface<'_> {
-        fn prepare(&mut self, context: &gpu::Context, encoder: &mut gpu::CommandEncoder) {
-            self.camera.upload(context, encoder, self.frame);
-            self.pass.upload(context, &self.points, self.size);
-        }
-        fn draw(&self, pass: &mut gpu::RenderCommandEncoder, _: Placement, linear: bool) {
-            let quarter = std::f32::consts::FRAC_PI_4;
-            let style = Style {
-                columns: 40,
-                ..Style::default()
-            };
-            self.pass.draw(
-                pass,
-                self.camera.luma(),
-                self.index,
-                &Pose::IDENTITY,
-                [-quarter, quarter, quarter, -quarter],
-                &Pose::IDENTITY,
-                &self.model,
-                &style,
-                self.time,
-                linear,
-            );
-        }
-        fn submitted(&mut self, _: &gpu::SyncPoint) {}
-    }
+}
 
+/// The surfaces' code as the app draws it for one eye.
+struct Surfaces<'a> {
+    pass: &'a mut SurfacePass,
+    camera: &'a mut GradePass,
+    frame: &'a Frame,
+    model: CameraModel,
+    depth: &'a EnvironmentDepth,
+    index: usize,
+    head: Pose,
+    time: f32,
+}
+
+impl Overlay for Surfaces<'_> {
+    fn prepare(&mut self, context: &gpu::Context, encoder: &mut gpu::CommandEncoder) {
+        self.camera.upload(context, encoder, self.frame);
+        self.pass.upload(context, self.depth);
+    }
+    fn draw(&self, pass: &mut gpu::RenderCommandEncoder, _: Placement, linear: bool) {
+        let quarter = std::f32::consts::FRAC_PI_4;
+        let style = Style {
+            columns: 40,
+            ..Style::default()
+        };
+        let fov = [-quarter, quarter, quarter, -quarter];
+        self.pass.draw(
+            pass,
+            self.camera.luma(),
+            self.index,
+            &self.head,
+            fov,
+            &self.head,
+            &self.model,
+            &style,
+            self.time,
+            linear,
+        );
+    }
+    fn submitted(&mut self, _: &gpu::SyncPoint) {}
+}
+
+/// The code on the surfaces of `depth`, seen by eye `index` and a camera,
+/// both at `head` looking down -z, 90 degrees across, at `time`, over an
+/// even grey scene: the rendered pixels and their width.
+fn render_surfaces(
+    depth: &EnvironmentDepth,
+    index: usize,
+    head: Pose,
+    time: f32,
+) -> (Vec<u8>, u32) {
     let context = mar_core::init_context(None).expect("no GPU");
-    let (w, h) = (320u32, 320u32);
-    let mut frame = Frame::new(w, h, Eye::Left);
+    let w = 320u32;
+    let mut frame = Frame::new(w, w, Eye::Left);
     frame.luma_mut().fill(200);
-    // The eye and the camera at the head, 90 degrees across, looking ahead.
     let model = CameraModel {
         focal: [w as f32 / 2.0; 2],
         principal: [w as f32 / 2.0; 2],
-        size: [w, h],
+        size: [w, w],
         orientation: [1.0, 0.0, 0.0, 0.0],
         position: [0.0; 3],
     };
-    // A plane 2 m ahead, 6 m across. The left eye's grid has it sensed left
-    // of x = 1 m only, three quarters of the way across the view; the
-    // right eye's, right of x = -1 m only.
-    let size = [32u32, 32];
-    let plane = |sensed: fn(f32) -> bool| {
-        (0..size[1])
-            .flat_map(|j| (0..size[0]).map(move |i| (i, j)))
-            .map(move |(i, j)| {
-                let x = -3.0 + 6.0 * i as f32 / 31.0;
-                let y = 3.0 - 6.0 * j as f32 / 31.0;
-                if sensed(x) {
-                    [x, y, -2.0, 2.0]
-                } else {
-                    [0.0; 4]
-                }
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut points = plane(|x| x <= 1.0);
-    points.extend(plane(|x| x >= -1.0));
     let format = gpu::TextureFormat::Rgba8Unorm;
     let mut pass = SurfacePass::new(&context, format);
-    let mut camera = GradePass::new(&context, format, [w, h]);
-    let mut black = Grade::t1();
-    black.lift = 0.0;
-    black.black = 1.0;
-    black.white = 1.0;
+    let mut camera = GradePass::new(&context, format, [w, w]);
+    let mut overlay = Surfaces {
+        pass: &mut pass,
+        camera: &mut camera,
+        frame: &frame,
+        model,
+        depth,
+        index,
+        head,
+        time,
+    };
+    let pixels = mar_core::render::render_offscreen(
+        &context,
+        &frame,
+        &black(),
+        0.0,
+        &[],
+        &mut [&mut overlay],
+    );
+    camera.destroy(&context);
+    pass.destroy(&context);
+    (pixels, w)
+}
+
+/// The green of each pixel of a render.
+fn green(pixels: &[u8]) -> Vec<u8> {
+    pixels.chunks(4).map(|p| p[1]).collect()
+}
+
+/// The code on a surface: drawn on a wall two metres ahead where the
+/// headset sensed it, and nowhere it sensed nothing; each eye from its own
+/// layer of the depth.
+#[test]
+#[ignore = "requires a working GPU context"]
+fn the_code_lies_on_sensed_surfaces() {
+    // The left eye's layer sensed over the left three quarters, the
+    // right's over the right three quarters.
+    let depth = wall_depth(
+        2.0,
+        |layer, u| {
+            if layer == 0 { u <= 0.75 } else { u >= 0.25 }
+        },
+    );
     for index in [0, 1] {
         let (mut sensed, mut unsensed) = (0u32, 0u32);
         for time in [0.3f32, 1.7, 3.1] {
-            let mut overlay = Surface {
-                pass: &mut pass,
-                camera: &mut camera,
-                frame: &frame,
-                model,
-                points: points.clone(),
-                size,
-                index,
-                time,
-            };
-            let pixels = mar_core::render::render_offscreen(
-                &context,
-                &frame,
-                &black,
-                0.0,
-                &[],
-                &mut [&mut overlay],
-            );
-            for y in 0..h {
+            let (pixels, w) = render_surfaces(&depth, index, Pose::IDENTITY, time);
+            for y in 0..w {
                 for x in 0..w {
                     let p = &pixels[((y * w + x) * 4) as usize..][..3];
                     let lit = p[1] > 60;
@@ -238,105 +277,6 @@ fn the_code_lies_on_sensed_surfaces() {
         assert!(sensed > 1000, "eye {index}: too little code: {sensed}");
         assert_eq!(unsensed, 0, "eye {index}: code where nothing was sensed");
     }
-    camera.destroy(&context);
-    pass.destroy(&context);
-}
-
-/// A wall `depth` metres ahead of the origin, facing it, as the headset's
-/// depth would give it: a grid of points wide enough to fill a 90 degree
-/// view from near the origin.
-fn wall(depth: f32) -> (Vec<[f32; 4]>, [u32; 2]) {
-    let size = [48u32, 48];
-    let reach = 1.5 * depth;
-    let points = (0..size[1])
-        .flat_map(|j| (0..size[0]).map(move |i| (i, j)))
-        .map(|(i, j)| {
-            let x = -reach + 2.0 * reach * i as f32 / 47.0;
-            let y = reach - 2.0 * reach * j as f32 / 47.0;
-            [x, y, -depth, depth]
-        })
-        .collect();
-    (points, size)
-}
-
-/// The code on a wall `depth` metres ahead, seen by an eye and a camera at
-/// `head` looking down -z, 90 degrees across, at `time`: the green channel.
-fn render_wall(depth: f32, head: mar_core::projection::Pose, time: f32) -> (Vec<u8>, u32) {
-    use code_sight::surface::SurfacePass;
-    use mar_core::projection::{CameraModel, Pose};
-
-    struct Wall<'a> {
-        pass: &'a mut SurfacePass,
-        camera: &'a mut GradePass,
-        frame: &'a Frame,
-        model: CameraModel,
-        points: Vec<[f32; 4]>,
-        size: [u32; 2],
-        head: Pose,
-        time: f32,
-    }
-    impl Overlay for Wall<'_> {
-        fn prepare(&mut self, context: &gpu::Context, encoder: &mut gpu::CommandEncoder) {
-            self.camera.upload(context, encoder, self.frame);
-            self.pass.upload(context, &self.points, self.size);
-        }
-        fn draw(&self, pass: &mut gpu::RenderCommandEncoder, _: Placement, linear: bool) {
-            let quarter = std::f32::consts::FRAC_PI_4;
-            let style = Style {
-                columns: 40,
-                ..Style::default()
-            };
-            let fov = [-quarter, quarter, quarter, -quarter];
-            self.pass.draw(
-                pass,
-                self.camera.luma(),
-                0,
-                &self.head,
-                fov,
-                &self.head,
-                &self.model,
-                &style,
-                self.time,
-                linear,
-            );
-        }
-        fn submitted(&mut self, _: &gpu::SyncPoint) {}
-    }
-
-    let context = mar_core::init_context(None).expect("no GPU");
-    let w = 320u32;
-    let mut frame = Frame::new(w, w, Eye::Left);
-    frame.luma_mut().fill(200);
-    let model = CameraModel {
-        focal: [w as f32 / 2.0; 2],
-        principal: [w as f32 / 2.0; 2],
-        size: [w, w],
-        orientation: [1.0, 0.0, 0.0, 0.0],
-        position: [0.0; 3],
-    };
-    let format = gpu::TextureFormat::Rgba8Unorm;
-    let mut pass = SurfacePass::new(&context, format);
-    let mut camera = GradePass::new(&context, format, [w, w]);
-    let mut black = Grade::t1();
-    black.lift = 0.0;
-    black.black = 1.0;
-    black.white = 1.0;
-    let (points, size) = wall(depth);
-    let mut overlay = Wall {
-        pass: &mut pass,
-        camera: &mut camera,
-        frame: &frame,
-        model,
-        points,
-        size,
-        head,
-        time,
-    };
-    let pixels =
-        mar_core::render::render_offscreen(&context, &frame, &black, 0.0, &[], &mut [&mut overlay]);
-    camera.destroy(&context);
-    pass.destroy(&context);
-    (pixels.chunks(4).map(|p| p[1]).collect(), w)
 }
 
 /// The glyphs are fixed to the surface: moving the head sideways moves the
@@ -344,15 +284,16 @@ fn render_wall(depth: f32, head: mar_core::projection::Pose, time: f32) -> (Vec<
 #[test]
 #[ignore = "requires a working GPU context"]
 fn the_code_holds_still_on_the_surface_as_the_head_moves() {
-    use mar_core::projection::Pose;
-    let (before, w) = render_wall(2.0, Pose::IDENTITY, 1.3);
+    let depth = wall_depth(2.0, |_, _| true);
+    let (before, w) = render_surfaces(&depth, 0, Pose::IDENTITY, 1.3);
     // Five centimetres to the right: a wall 2 m off moves 4 px left on a
     // 320 px, 90 degree view.
     let moved = Pose {
         position: [0.05, 0.0, 0.0],
         ..Pose::IDENTITY
     };
-    let (after, _) = render_wall(2.0, moved, 1.3);
+    let (after, _) = render_surfaces(&depth, 0, moved, 1.3);
+    let (before, after) = (green(&before), green(&after));
     let difference = |shift: i32| {
         let mut sum = 0u64;
         for y in 40..w as i32 - 40 {
@@ -381,14 +322,14 @@ fn the_code_holds_still_on_the_surface_as_the_head_moves() {
 #[test]
 #[ignore = "requires a working GPU context"]
 fn the_code_keeps_its_density_on_screen() {
-    use mar_core::projection::Pose;
     // How finely the code alternates along rows: lit-unlit changes per
     // lit pixel, over a few moments.
-    let fineness = |depth: f32| {
+    let fineness = |distance: f32| {
+        let depth = wall_depth(distance, |_, _| true);
         let (mut changes, mut lit) = (0u32, 0u32);
         for time in [0.4f32, 1.9, 3.3, 4.8] {
-            let (green, w) = render_wall(depth, Pose::IDENTITY, time);
-            for row in green.chunks(w as usize) {
+            let (pixels, w) = render_surfaces(&depth, 0, Pose::IDENTITY, time);
+            for row in green(&pixels).chunks(w as usize) {
                 for pair in row.windows(2) {
                     changes += ((pair[0] > 60) != (pair[1] > 60)) as u32;
                 }

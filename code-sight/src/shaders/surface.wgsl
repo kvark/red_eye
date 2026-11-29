@@ -38,25 +38,62 @@ struct Params {
     head: vec4<f32>,
     // The trail's colour (rgb), and overall opacity (a).
     trail: vec4<f32>,
-    // The mesh's columns and rows of points; the most two corners of a
-    // triangle may differ in depth (as a ratio) before it is a gap between
-    // things rather than a surface; and where this eye's points start.
+    // This eye's depth view to the world: the rows of a rigid 3x4
+    // transform.
+    depth_x: vec4<f32>,
+    depth_y: vec4<f32>,
+    depth_z: vec4<f32>,
+    // Tangents of the depth view's frustum: left, right, up, down.
+    depth_fov: vec4<f32>,
+    // The depth image's width and height, its near plane, and its far
+    // plane (0 for infinitely far).
+    depth_size: vec4<f32>,
+    // The mesh's columns and rows of points, and depth pixels between
+    // them; the most two corners of a triangle may differ in depth (as a
+    // ratio) before it is a gap between things rather than a surface.
     mesh: vec4<f32>,
+    // Where this eye's layer starts in `depth`, in values.
+    layer: vec4<u32>,
 }
 var<uniform> params: Params;
 
-// The meshes' points, layer by layer and row by row: position in the world
-// (xyz) and depth ahead of the view it was sensed from (w), 0 where nothing
-// was sensed.
-var<storage, read> points: array<vec4<f32>>;
+// The headset's depth as it stores it, 0..1 a pixel, layer by layer and
+// row by row (top first); 1 or more where nothing was sensed.
+var<storage, read> depth: array<f32>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) world: vec3<f32>,
 }
 
+// The mesh's point `i, j`: where its depth pixel's surface is in the world
+// (xyz), and how far ahead of the depth view (w); all 0 where nothing was
+// sensed. As `EnvironmentDepth::point` finds it.
 fn point_at(i: u32, j: u32) -> vec4<f32> {
-    return points[u32(params.mesh.w) + j * u32(params.mesh.x) + i];
+    let size = params.depth_size.xy;
+    let step = u32(params.mesh.z);
+    let x = min(i * step, u32(size.x) - 1u);
+    let y = min(j * step, u32(size.y) - 1u);
+    let raw = depth[params.layer.x + y * u32(size.x) + x];
+    if raw < 0.0 || raw >= 1.0 {
+        return vec4<f32>(0.0);
+    }
+    // Stored like an OpenGL depth buffer, between the near and far planes.
+    let ndc = 2.0 * raw - 1.0;
+    let near = params.depth_size.z;
+    let far = params.depth_size.w;
+    var z = 2.0 * near / (1.0 - ndc);
+    if far > 0.0 {
+        z = 2.0 * far * near / ((far + near) - ndc * (far - near));
+    }
+    let uv = (vec2<f32>(f32(x), f32(y)) + 0.5) / size;
+    let l = params.depth_fov.x;
+    let r = params.depth_fov.y;
+    let u = params.depth_fov.z;
+    let d = params.depth_fov.w;
+    let local = vec4<f32>((l + uv.x * (r - l)) * z, (u - uv.y * (u - d)) * z, -z, 1.0);
+    let world = vec3<f32>(dot(params.depth_x, local), dot(params.depth_y, local), dot(params.depth_z, local));
+    return vec4<f32>(world, z);
 }
 
 // Two triangles a cell of the grid of points, made here from the vertex's
@@ -79,7 +116,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOutput {
     let near = min(a.w, min(b.w, c.w));
     let far = max(a.w, max(b.w, c.w));
     var out: VertexOutput;
-    if near <= 0.0 || far > params.mesh.z * near {
+    if near <= 0.0 || far > params.mesh.w * near {
         out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         out.world = vec3<f32>(0.0);
         return out;

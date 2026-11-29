@@ -365,7 +365,8 @@ The plan, as it was:
   also show as code between drops.
 - The code lies on the room's surfaces (`surface.rs`,
   `shaders/surface.wgsl`). The headset's depth becomes a mesh in the
-  world, every other depth pixel, drawn for each eye from its own pose, so
+  world, a point for every depth pixel, made on the GPU from the depth as
+  stored, and drawn for each eye from its own pose, so
   each glyph sits at the depth of the surface behind it. Each eye has its
   own mesh, from the depth layer sensed for that eye. It covers that eye's
   whole view, and opens around objects where that eye sees past them. Triangles that
@@ -392,8 +393,6 @@ Next:
 - See it worn: whether the code reads as on the surfaces; the seams where
   a curved object's facing crosses from one axis to the next; floors'
   flow snapping when the wearer turns past 45 degrees.
-- The mesh is rebuilt on the display thread (1.6 ms a frame): move it to
-  a worker, or the GPU.
 - People and objects as code: the detector and depth (RedEye's outline cut)
   give silhouettes to fill with dense, bright code, and outlines to trace.
 - A boot of its own (the view filling with code), built on RedEye's

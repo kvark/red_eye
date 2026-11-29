@@ -5,20 +5,25 @@
 # reports the headset off, so without this every run needs a person wearing
 # it. Everything here resets on reboot; `--restore` undoes it sooner.
 #
-# Usage: tools/quest_setup.sh [--wifi] [--restore]
+# Usage: tools/quest_setup.sh [--wifi] [--restore] [--user N]
 # Set ANDROID_SERIAL when more than one device (or the same headset over USB
-# and Wi-Fi) is attached.
+# and Wi-Fi) is attached. Permissions are granted per Android user, user 0
+# (the headset's owner) unless `--user` says otherwise; an app launched in
+# another account has none of them, and cannot open the camera or depth.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1 # Git Bash on Windows would rewrite /sdcard paths
 
 wifi=0
 restore=0
-for arg in "$@"; do
-    case "$arg" in
+user=0
+while [ $# -gt 0 ]; do
+    case "$1" in
         --wifi) wifi=1 ;;
         --restore) restore=1 ;;
-        *) echo "unknown argument: $arg" >&2; exit 2 ;;
+        --user) user="$2"; shift ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
+    shift
 done
 
 adb get-state >/dev/null
@@ -41,11 +46,21 @@ echo "proximity: simulated worn; stays awake on USB"
 # per-pass descriptor-pool messages within seconds.
 adb logcat -G 16M
 
-if adb shell pm list packages | grep -q 'rust.red_eye_xr'; then
-    adb shell pm grant rust.red_eye_xr horizonos.permission.HEADSET_CAMERA
-    adb shell pm grant rust.red_eye_xr com.oculus.permission.USE_SCENE
-    adb shell pm grant rust.red_eye_xr android.permission.RECORD_AUDIO
-    echo "granted HEADSET_CAMERA, USE_SCENE (the headset's depth) and RECORD_AUDIO (voice) to rust.red_eye_xr"
+# Each app's runtime permissions: the camera, the headset's depth, and for
+# RedEye the microphone (voice).
+grant() {
+    local package="$1"; shift
+    adb shell pm list packages --user "$user" | grep -q "$package" || return 0
+    for permission in "$@"; do
+        adb shell pm grant --user "$user" "$package" "$permission"
+    done
+    echo "granted $* to $package (user $user)"
+}
+grant rust.red_eye_xr horizonos.permission.HEADSET_CAMERA com.oculus.permission.USE_SCENE     android.permission.RECORD_AUDIO
+grant rust.code_sight_xr horizonos.permission.HEADSET_CAMERA com.oculus.permission.USE_SCENE
+current=$(adb shell am get-current-user | tr -d '')
+if [ "$current" != "$user" ]; then
+    echo "warning: the headset runs as user $current, not $user: apps launched now lack these grants" >&2
 fi
 
 if [ "$wifi" = 1 ]; then

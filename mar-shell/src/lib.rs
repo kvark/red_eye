@@ -285,6 +285,9 @@ pub struct Senses<'a> {
 
 /// One eye being drawn.
 pub struct EyeView {
+    /// Which eye, in OpenXR's view order: 0 left, 1 right. The headset's
+    /// depth has a layer per eye in the same order.
+    pub index: usize,
     /// Carries the camera image, and anything drawn in its coordinates,
     /// onto this eye, as if taken with the head where it is now.
     pub placement: Placement,
@@ -1007,7 +1010,7 @@ impl<V: Vision> Shell<V> {
         };
         enter(Step::Draw);
         let extent = self.surface.extent();
-        for &(ref xr_view, view) in &views {
+        for (index, &(ref xr_view, view)) in views.iter().enumerate() {
             let fov = [
                 xr_view.fov.angle_left,
                 xr_view.fov.angle_right,
@@ -1026,6 +1029,7 @@ impl<V: Vision> Shell<V> {
                 },
             );
             let mut eye = EyeView {
+                index,
                 placement: Placement::FULLSCREEN,
                 eye: pose(xr_view),
                 head,

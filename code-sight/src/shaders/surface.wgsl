@@ -1,9 +1,13 @@
 // The code on the room's surfaces: a mesh of the headset's depth, drawn for
 // each eye from its own pose, so every glyph lies on the surface behind it
-// in stereo. Where a glyph falls on the mesh is set from the camera's view
-// with the head where it is now: cells keep their size on screen, near or
-// far, both eyes agree on them, and the code reads as painted on whatever
-// it lands on. `code.wgsl` makes the code.
+// in stereo. Each eye's mesh is from its own depth layer, sensed from its
+// own side: it covers that eye's whole view, and opens around objects
+// where that eye sees past them.
+//
+// Where a glyph falls on the mesh is set from the camera's view with the
+// head where it is now: cells keep their size on screen, near or far, both
+// eyes agree on them, and the code reads as painted on whatever it lands
+// on. `code.wgsl` makes the code.
 
 struct Params {
     // World to eye: the rows of a rigid 3x4 transform.
@@ -23,15 +27,16 @@ struct Params {
     head: vec4<f32>,
     // The trail's colour (rgb), and overall opacity (a).
     trail: vec4<f32>,
-    // The mesh's columns and rows of points, and the most two corners of a
+    // The mesh's columns and rows of points; the most two corners of a
     // triangle may differ in depth (as a ratio) before it is a gap between
-    // things rather than a surface.
+    // things rather than a surface; and where this eye's points start.
     mesh: vec4<f32>,
 }
 var<uniform> params: Params;
 
-// The mesh's points row by row: position in the world (xyz) and depth
-// ahead of the view it was sensed from (w), 0 where nothing was sensed.
+// The meshes' points, layer by layer and row by row: position in the world
+// (xyz) and depth ahead of the view it was sensed from (w), 0 where nothing
+// was sensed.
 var<storage, read> points: array<vec4<f32>>;
 
 struct VertexOutput {
@@ -40,7 +45,7 @@ struct VertexOutput {
 }
 
 fn point_at(i: u32, j: u32) -> vec4<f32> {
-    return points[j * u32(params.mesh.x) + i];
+    return points[u32(params.mesh.w) + j * u32(params.mesh.x) + i];
 }
 
 // Two triangles a cell of the grid of points, made here from the vertex's

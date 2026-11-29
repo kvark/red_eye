@@ -366,7 +366,9 @@ The plan, as it was:
 - The code lies on the room's surfaces (`surface.rs`,
   `shaders/surface.wgsl`). The headset's depth becomes a mesh in the
   world, every other depth pixel, drawn for each eye from its own pose, so
-  each glyph sits at the depth of the surface behind it. Triangles that
+  each glyph sits at the depth of the surface behind it. Each eye has its
+  own mesh, from the depth layer sensed for that eye. It covers that eye's
+  whole view, and opens around objects where that eye sees past them. Triangles that
   span a jump in depth (over 15%) are left open, so objects stand apart
   from what is behind them. The glyph grid is in screen space: each spot
   of the mesh is projected into the camera's view from the head now. Code
@@ -382,7 +384,6 @@ The plan, as it was:
 Next:
 - See it worn: whether the code reads as on the surfaces, and how it holds
   as the head turns (the grid follows the head, the mesh the world).
-- The mesh is from the left eye's depth; the right eye's far edge has none.
 - People and objects as code: the detector and depth (RedEye's outline cut)
   give silhouettes to fill with dense, bright code, and outlines to trace.
 - A boot of its own (the view filling with code), built on RedEye's

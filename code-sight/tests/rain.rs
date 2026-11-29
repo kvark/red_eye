@@ -113,7 +113,8 @@ fn the_code_is_green_and_follows_the_scene() {
 }
 
 /// The code on a surface: drawn on a plane two metres ahead where the
-/// headset sensed it, and nowhere it sensed nothing.
+/// headset sensed it, and nowhere it sensed nothing; each eye from its own
+/// grid.
 #[test]
 #[ignore = "requires a working GPU context"]
 fn the_code_lies_on_sensed_surfaces() {
@@ -127,6 +128,7 @@ fn the_code_lies_on_sensed_surfaces() {
         model: CameraModel,
         points: Vec<[f32; 4]>,
         size: [u32; 2],
+        index: usize,
         time: f32,
     }
     impl Overlay for Surface<'_> {
@@ -145,6 +147,7 @@ fn the_code_lies_on_sensed_surfaces() {
             self.pass.draw(
                 pass,
                 self.camera.luma(),
+                self.index,
                 &Pose::IDENTITY,
                 [-quarter, quarter, quarter, -quarter],
                 image,
@@ -169,21 +172,26 @@ fn the_code_lies_on_sensed_surfaces() {
         orientation: [1.0, 0.0, 0.0, 0.0],
         position: [0.0; 3],
     };
-    // A plane 2 m ahead, 6 m across; sensed left of x = 1 m only, which is
-    // three quarters of the way across the view.
+    // A plane 2 m ahead, 6 m across. The left eye's grid has it sensed left
+    // of x = 1 m only, three quarters of the way across the view; the
+    // right eye's, right of x = -1 m only.
     let size = [32u32, 32];
-    let points: Vec<[f32; 4]> = (0..size[1])
-        .flat_map(|j| (0..size[0]).map(move |i| (i, j)))
-        .map(|(i, j)| {
-            let x = -3.0 + 6.0 * i as f32 / 31.0;
-            let y = 3.0 - 6.0 * j as f32 / 31.0;
-            if x <= 1.0 {
-                [x, y, -2.0, 2.0]
-            } else {
-                [0.0; 4]
-            }
-        })
-        .collect();
+    let plane = |sensed: fn(f32) -> bool| {
+        (0..size[1])
+            .flat_map(|j| (0..size[0]).map(move |i| (i, j)))
+            .map(move |(i, j)| {
+                let x = -3.0 + 6.0 * i as f32 / 31.0;
+                let y = 3.0 - 6.0 * j as f32 / 31.0;
+                if sensed(x) {
+                    [x, y, -2.0, 2.0]
+                } else {
+                    [0.0; 4]
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut points = plane(|x| x <= 1.0);
+    points.extend(plane(|x| x >= -1.0));
     let format = gpu::TextureFormat::Rgba8Unorm;
     let mut pass = SurfacePass::new(&context, format);
     let mut camera = GradePass::new(&context, format, [w, h]);
@@ -191,42 +199,47 @@ fn the_code_lies_on_sensed_surfaces() {
     black.lift = 0.0;
     black.black = 1.0;
     black.white = 1.0;
-    let (mut sensed, mut unsensed) = (0u32, 0u32);
-    for time in [0.3f32, 1.7, 3.1] {
-        let mut overlay = Surface {
-            pass: &mut pass,
-            camera: &mut camera,
-            frame: &frame,
-            model,
-            points: points.clone(),
-            size,
-            time,
-        };
-        let pixels = mar_core::render::render_offscreen(
-            &context,
-            &frame,
-            &black,
-            0.0,
-            &[],
-            &mut [&mut overlay],
-        );
-        for y in 0..h {
-            for x in 0..w {
-                let p = &pixels[((y * w + x) * 4) as usize..][..3];
-                let lit = p[1] > 60;
-                if lit {
-                    assert!(p[1] >= p[0] && p[1] >= p[2], "not green: {p:?}");
-                }
-                if x < w * 6 / 10 {
-                    sensed += lit as u32;
-                } else if x > w * 8 / 10 {
-                    unsensed += lit as u32;
+    for index in [0, 1] {
+        let (mut sensed, mut unsensed) = (0u32, 0u32);
+        for time in [0.3f32, 1.7, 3.1] {
+            let mut overlay = Surface {
+                pass: &mut pass,
+                camera: &mut camera,
+                frame: &frame,
+                model,
+                points: points.clone(),
+                size,
+                index,
+                time,
+            };
+            let pixels = mar_core::render::render_offscreen(
+                &context,
+                &frame,
+                &black,
+                0.0,
+                &[],
+                &mut [&mut overlay],
+            );
+            for y in 0..h {
+                for x in 0..w {
+                    let p = &pixels[((y * w + x) * 4) as usize..][..3];
+                    let lit = p[1] > 60;
+                    if lit {
+                        assert!(p[1] >= p[0] && p[1] >= p[2], "not green: {p:?}");
+                    }
+                    // Mirrored for the right eye.
+                    let x = if index == 0 { x } else { w - 1 - x };
+                    if x < w * 6 / 10 {
+                        sensed += lit as u32;
+                    } else if x > w * 8 / 10 {
+                        unsensed += lit as u32;
+                    }
                 }
             }
         }
+        assert!(sensed > 1000, "eye {index}: too little code: {sensed}");
+        assert_eq!(unsensed, 0, "eye {index}: code where nothing was sensed");
     }
-    assert!(sensed > 1000, "too little code on the surface: {sensed}");
-    assert_eq!(unsensed, 0, "code where nothing was sensed");
     camera.destroy(&context);
     pass.destroy(&context);
 }

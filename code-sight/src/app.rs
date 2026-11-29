@@ -65,12 +65,11 @@ impl Vision for CodeSight {
             self.camera.upload(context, encoder, frame);
             self.seen = true;
         }
-        // The room's surfaces, from the left eye's depth: it and the
-        // right's see nearly the same.
+        // The room's surfaces, a mesh for each eye from its own depth.
         if senses.environment_changed
             && let Some((depth, _)) = senses.environment
         {
-            let (points, size) = surface::grid(depth, 0, surface::STEP);
+            let (points, size) = surface::grid(depth, surface::STEP);
             self.surface.upload(context, &points, size);
         }
     }
@@ -85,6 +84,7 @@ impl Vision for CodeSight {
             self.surface.draw(
                 pass,
                 self.camera.luma(),
+                eye.index,
                 &eye.eye,
                 eye.fov,
                 camera.image_from_world(&eye.head),

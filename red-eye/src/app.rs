@@ -58,6 +58,10 @@ const EXPOSURE_INTERVAL: Duration = Duration::from_millis(500);
 const EXPOSURE_SMOOTHING: f32 = 0.3;
 const EXPOSURE_STEP: f32 = 0.05;
 
+/// Milliseconds between frames offered to the detector; see
+/// `Vision::detect_interval`.
+const DETECT_EVERY_MS: u64 = 200;
+
 /// Frames a track must be seen in before it is outlined.
 const CONFIRM_HITS: u32 = 2;
 
@@ -592,6 +596,15 @@ impl Vision for RedEye {
 
     fn placement_distance(&self) -> f32 {
         self.placement_distance
+    }
+
+    /// Five times a second. D-FINE takes about 74 ms of GPU time a frame on
+    /// a Quest 3S, so at ten it held three quarters of the GPU and the view
+    /// ran at 26 Hz; at five it runs at about 51. Boxes are placed from
+    /// where their frame was taken, so they stay on their objects between
+    /// detections, and tracks coast through the gaps.
+    fn detect_interval(&self) -> Duration {
+        Duration::from_millis(DETECT_EVERY_MS)
     }
 
     fn draw(&mut self, pass: &mut gpu::RenderCommandEncoder, eye: &EyeView) {

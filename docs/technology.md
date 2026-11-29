@@ -519,6 +519,22 @@ frames; finer submission chunks let it interleave but slow inference.
 YOLOX-Nano fits today. Thermals: SoC at about 36 °C after a few minutes,
 no throttling.
 
+**The whole of RedEye** (November 2026): D-FINE-N, Depth Anything V2 Small
+at 2 Hz for the outline, the HUD, the mesh. The detection rate sets the
+frame rate, so a vision caps it (`Vision::detect_interval`):
+
+| Detection | Depth Anything | Render |
+|---|---|---|
+| as fast as it goes (10.4 Hz) | 2 Hz | 26 Hz |
+| capped at 10 Hz (7.8 Hz) | 2 Hz | 39 Hz |
+| capped at 10 Hz (8.6 Hz) | off | 49 Hz |
+| capped at 5 Hz | 2 Hz | 51 Hz |
+
+RedEye detects at 5 Hz. Its boxes are placed from the pose their frame was
+taken at, so they stay on their objects between detections, and tracks
+coast through the gaps. CodeSight runs YOLOX-Nano at 10 Hz and holds
+72 Hz.
+
 ## Risks and open questions
 
 1. **Meganeura throughput on Adreno** is the dominant risk, and the one we

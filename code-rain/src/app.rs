@@ -110,8 +110,14 @@ impl Vision for CodeRain {
             dim: self.start.dark,
             ..Curtain::OPEN
         };
-        self.curtain
-            .draw(pass, &dark, eye.extent, self.time, eye.linear_target);
+        self.curtain.draw(
+            pass,
+            &dark,
+            eye.ahead(1.5),
+            eye.extent,
+            self.time,
+            eye.linear_target,
+        );
         if !self.seen {
             return;
         }

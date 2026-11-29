@@ -909,6 +909,7 @@ struct EffectParams {
     curtain: [f32; 4],
     glow: [f32; 4],
     frame: [f32; 4],
+    centre: [f32; 4],
 }
 
 #[derive(blade_macros::ShaderData)]
@@ -947,11 +948,15 @@ impl EffectPass {
     }
 
     /// Draw `curtain` over a target of `target_size` pixels at `time`
-    /// seconds; nothing when it is open.
+    /// seconds; nothing when it is open. Its band is about `centre`, -1..1
+    /// across the view, x right and y up: give each eye the same point in
+    /// the world as it sees it, and the eyes see one band closing to one
+    /// dot rather than two.
     pub fn draw(
         &self,
         pass: &mut gpu::RenderCommandEncoder,
         curtain: &Curtain,
+        centre: [f32; 2],
         target_size: [u32; 2],
         time: f32,
         linear_target: bool,
@@ -973,6 +978,7 @@ impl EffectPass {
                         time,
                         if linear_target { 1.0 } else { 0.0 },
                     ],
+                    centre: [centre[0], centre[1], 0.0, 0.0],
                 },
             },
         );

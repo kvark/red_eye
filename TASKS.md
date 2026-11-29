@@ -272,7 +272,10 @@ because the lines come from interpolated values.
   the headset's depth and the detector reported as they come up. Damage
   tears the picture: the app draws bands of the camera's own picture over
   passthrough, thrown sideways, and shakes the HUD. Shutdown collapses the
-  view to a line, then a dot, then black, until the next boot. The app
+  view to a line, then a dot, then black, until the next boot. The band
+  closes about the point 1.5 m straight ahead as each eye sees it, not
+  each eye's middle: the frustums are wider on the outer side, so the
+  middles look apart and worn the dot was two. The app
   boots on start. Voice plays any of them: "power up", "reboot", "glitch",
   "malfunction", "wobble", "power down", "shut down", "go dark" and a few
   more (`EFFECTS` in `tools/prepare_moonshine.py`). So does naming one in

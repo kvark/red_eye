@@ -508,13 +508,14 @@ fn brackets_draw_corners_and_ranges_draw_their_own() {
 }
 
 /// The curtain hides the view when closed, and as a thin open band lights
-/// a line across the middle and keeps the rest black.
+/// a line across the middle and keeps the rest black. Closing about a
+/// point off the middle, it closes there.
 #[test]
 #[ignore = "requires a working GPU context"]
 fn the_curtain_closes_to_black_and_opens_from_a_line() {
     use mar_core::render::{Curtain, EffectPass, Overlay, Placement};
 
-    struct Over<'a>(&'a EffectPass, Curtain);
+    struct Over<'a>(&'a EffectPass, Curtain, [f32; 2]);
     impl Overlay for Over<'_> {
         fn prepare(&mut self, _: &blade_graphics::Context, _: &mut blade_graphics::CommandEncoder) {
         }
@@ -524,7 +525,7 @@ fn the_curtain_closes_to_black_and_opens_from_a_line() {
             _: Placement,
             linear: bool,
         ) {
-            self.0.draw(pass, &self.1, [200, 200], 0.0, linear);
+            self.0.draw(pass, &self.1, self.2, [200, 200], 0.0, linear);
         }
         fn submitted(&mut self, _: &blade_graphics::SyncPoint) {}
     }
@@ -534,16 +535,17 @@ fn the_curtain_closes_to_black_and_opens_from_a_line() {
     let mut frame = Frame::new(200, 200, Eye::Left);
     frame.luma_mut().fill(150);
     let pass = EffectPass::new(&context, blade_graphics::TextureFormat::Rgba8Unorm);
-    let render = |curtain: Curtain| {
+    let render_about = |curtain: Curtain, centre: [f32; 2]| {
         mar_core::render::render_offscreen(
             &context,
             &frame,
             &Grade::t1(),
             0.0,
             &[],
-            &mut [&mut Over(&pass, curtain)],
+            &mut [&mut Over(&pass, curtain, centre)],
         )
     };
+    let render = |curtain: Curtain| render_about(curtain, [0.0, 0.0]);
     let red = |pixels: &[u8], x: usize, y: usize| pixels[(y * 200 + x) * 4];
     let open = render(Curtain::OPEN);
     assert!(red(&open, 100, 30) > 40, "the open curtain hides the frame");
@@ -562,6 +564,28 @@ fn the_curtain_closes_to_black_and_opens_from_a_line() {
         "no line across the middle"
     );
     assert!(red(&line, 100, 30) < 3, "light above the line");
+    // About a point right of and above the middle: a short line through it
+    // lights there, and not the middle.
+    let dot = render_about(
+        Curtain {
+            open: [0.05, 0.005],
+            glow: 1.0,
+            ..Curtain::CLOSED
+        },
+        [0.5, 0.5],
+    );
+    let green = |pixels: &[u8], x: usize, y: usize| pixels[(y * 200 + x) * 4 + 1];
+    assert!(green(&dot, 150, 50) > 200, "no dot at the point");
+    assert!(green(&dot, 100, 100) < 3, "light at the middle");
+    // A band about that point dims all of the view, the far corner too.
+    let dimmed = render_about(
+        Curtain {
+            dim: 0.5,
+            ..Curtain::OPEN
+        },
+        [0.5, 0.5],
+    );
+    assert!(red(&dimmed, 2, 197) > 10, "the far corner is black");
     pass.destroy(&context);
 }
 

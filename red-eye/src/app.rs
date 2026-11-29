@@ -722,10 +722,12 @@ impl Vision for RedEye {
             hud::PANELS,
             Canvas::WHOLE,
         );
-        // The effect over everything.
+        // The effect over everything, closing on the point the panels are
+        // seen at.
         self.effect_pass.draw(
             pass,
             &look.curtain,
+            eye.ahead(PANEL_DISTANCE),
             eye.extent,
             self.time,
             eye.linear_target,

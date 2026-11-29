@@ -286,6 +286,25 @@ pub fn placement(camera: &CameraModel, eye: &Pose, fov: [f32; 4], distance: f32)
     }
 }
 
+/// Where `point` (in the frame `eye` is given in) shows in an eye at
+/// `eye` with frustum `fov` (`[left, right, up, down]` angles in radians):
+/// -1..1 across the frustum, x right and y up. `None` behind the eye.
+///
+/// One point projected into both eyes this way is seen as one, at its
+/// depth. The middle of each eye's frustum is not: the frustums are
+/// asymmetric, wider on the outer side, so their middles look apart.
+pub fn in_view(eye: &Pose, fov: [f32; 4], point: Vec3) -> Option<[f32; 2]> {
+    let [x, y, z] = eye.inverse_apply(point);
+    if z >= 0.0 {
+        return None;
+    }
+    let [l, r, u, d] = fov.map(f32::tan);
+    Some([
+        (2.0 * x + (r + l) * z) / ((r - l) * -z),
+        (2.0 * y + (u + d) * z) / ((u - d) * -z),
+    ])
+}
+
 /// Where `rect` (normalised image coordinates) from a frame the camera
 /// took with the head at `from` shows in a frame taken with the head at
 /// `to` (both in the base space), for what stands `distance` metres along
@@ -341,6 +360,51 @@ mod tests {
 
     fn close(a: [f32; 2], b: [f32; 2], tolerance: f32) -> bool {
         (a[0] - b[0]).abs() < tolerance && (a[1] - b[1]).abs() < tolerance
+    }
+
+    #[test]
+    fn a_point_ahead_is_off_the_middle_of_asymmetric_frustums() {
+        // Two eyes 64 mm apart, each frustum wider on its outer side, as
+        // the Quest's are.
+        let left = Pose {
+            position: [-0.032, 0.0, 0.0],
+            ..Pose::IDENTITY
+        };
+        let right = Pose {
+            position: [0.032, 0.0, 0.0],
+            ..Pose::IDENTITY
+        };
+        let (outer, inner, up, down) = (0.9_f32, 0.6_f32, 0.8_f32, -0.9_f32);
+        let left_fov = [-outer, inner, up, down];
+        let right_fov = [-inner, outer, up, down];
+        // Symmetric, a point on the axis is in the middle.
+        let middle = in_view(&Pose::IDENTITY, [-0.6, 0.6, 0.7, -0.7], [0.0, 0.0, -2.0]);
+        assert!(close(middle.unwrap(), [0.0, 0.0], 1e-6));
+        // A point 1.5 m ahead is right of the left eye's middle and left of
+        // the right eye's, by the same amount; and above both middles, as
+        // the frustums reach further down.
+        let ahead = [0.0, 0.0, -1.5];
+        let l = in_view(&left, left_fov, ahead).unwrap();
+        let r = in_view(&right, right_fov, ahead).unwrap();
+        assert!(l[0] > 0.1 && r[0] < -0.1, "{l:?} {r:?}");
+        assert!((l[0] + r[0]).abs() < 1e-5, "{l:?} {r:?}");
+        assert!(l[1] > 0.0 && (l[1] - r[1]).abs() < 1e-6, "{l:?} {r:?}");
+        // Its rays from both eyes meet there.
+        let ray = |eye: &Pose, fov: [f32; 4], p: [f32; 2]| {
+            let [l, r, u, d] = fov.map(f32::tan);
+            let x = (p[0] * (r - l) + (r + l)) / 2.0;
+            let y = (p[1] * (u - d) + (u + d)) / 2.0;
+            eye.apply([x * 1.5, y * 1.5, -1.5])
+        };
+        for (eye, fov, p) in [(left, left_fov, l), (right, right_fov, r)] {
+            let at = ray(&eye, fov, p);
+            assert!(
+                at.iter().zip(ahead).all(|(a, b)| (a - b).abs() < 1e-5),
+                "{at:?}"
+            );
+        }
+        // Behind the eye, nowhere.
+        assert!(in_view(&left, left_fov, [0.0, 0.0, 1.0]).is_none());
     }
 
     #[test]

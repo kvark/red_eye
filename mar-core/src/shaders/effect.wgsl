@@ -1,7 +1,9 @@
 // A whole-view effect over everything else, as a picture tube shows it
 // turning on and off: black outside an opening band, a glowing line along
 // the band's edges, dimming and static. Drawn per eye in the eye's own
-// coordinates, so it stays with the view like a screen.
+// coordinates, so it stays with the view like a screen. The band is about
+// a point given per eye, one point ahead of the head as each eye sees it,
+// so that the two eyes' bands, lines and final dot are seen as one.
 
 struct Params {
     // Half the open band's width and height, in shares of the view (1 is
@@ -11,6 +13,8 @@ struct Params {
     glow: vec4<f32>,
     // Viewport width and height in pixels, time (s), linear-target flag.
     frame: vec4<f32>,
+    // The band's middle, -1..1 across the view (x right, y up); unused.
+    centre: vec4<f32>,
 }
 var<uniform> params: Params;
 
@@ -42,9 +46,16 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let size = params.frame.xy;
-    // -1..1 across the view, and a pixel's size in those units.
-    let p = abs(in.position.xy / size * 2.0 - 1.0);
-    let pixel = 2.0 / size;
+    // -1..1 across the view (y up), then the distance from the band's
+    // middle, scaled so an open band reaches the view's farthest edge
+    // from it. The scale is the same on both sides, so the band spans the
+    // same angles either side of the middle, and the same in both eyes,
+    // whose frustums mirror each other.
+    let q = (in.position.xy / size * 2.0 - 1.0) * vec2<f32>(1.0, -1.0);
+    let centre = params.centre.xy;
+    let scale = 1.0 + abs(centre);
+    let p = abs(q - centre) / scale;
+    let pixel = 2.0 / size / scale;
     let open = params.curtain.xy;
     // Coverage of the band, softened over a pixel so its edges do not
     // crawl; a band thinner than a pixel still shows as a line.

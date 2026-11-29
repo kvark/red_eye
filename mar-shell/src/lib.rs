@@ -327,6 +327,15 @@ impl EyeView {
             None => eye_placement(self.fov),
         }
     }
+
+    /// Where the point `distance` metres straight ahead of the head shows
+    /// in this eye: -1..1 across its frustum, x right and y up. Both eyes
+    /// see it as one point at that depth, where each one's middle would
+    /// look like two.
+    pub fn ahead(&self, distance: f32) -> [f32; 2] {
+        let point = self.head.apply([0.0, 0.0, -distance]);
+        projection::in_view(&self.eye, self.fov, point).unwrap_or([0.0; 2])
+    }
 }
 
 /// A look at the world: one MAR app.

@@ -1,5 +1,5 @@
 // The code on one plane: the camera image's place in the view, carried on
-// past its edges, as the grade pass places the image. What CodeSight draws
+// past its edges, as the grade pass places the image. What CodeRain draws
 // before the headset's depth arrives; `code.wgsl` makes the code.
 
 

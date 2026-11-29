@@ -57,7 +57,7 @@ grant() {
     echo "granted $* to $package (user $user)"
 }
 grant rust.red_eye_xr horizonos.permission.HEADSET_CAMERA com.oculus.permission.USE_SCENE     android.permission.RECORD_AUDIO
-grant rust.code_sight_xr horizonos.permission.HEADSET_CAMERA com.oculus.permission.USE_SCENE
+grant rust.code_rain_xr horizonos.permission.HEADSET_CAMERA com.oculus.permission.USE_SCENE
 current=$(adb shell am get-current-user | tr -d '')
 if [ "$current" != "$user" ]; then
     echo "warning: the headset runs as user $current, not $user: apps launched now lack these grants" >&2

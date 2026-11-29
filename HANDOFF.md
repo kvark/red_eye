@@ -22,7 +22,7 @@ and each idea's status.
   pointed at when lost, with an assessment and an acquisition inset; boot,
   damage and shutdown effects; the T2-style HUD. About 50 Hz with D-FINE at
   5 Hz and Depth Anything at 2 Hz.
-- **CodeSight** (`code-sight`): the passthrough dark green, and falling
+- **CodeRain** (`code-rain`): the passthrough dark green, and falling
   code fixed to the room's surfaces from the headset's depth, one density
   on screen near or far, people and things as dense code. 72 Hz with
   YOLOX-Nano at 10 Hz.
@@ -64,15 +64,15 @@ adb shell mkdir -p /data/local/tmp/red_eye/moonshine/encoder /data/local/tmp/red
 adb push ref/dfine_nano_640x480/model.onnx /data/local/tmp/red_eye/dfine_nano.onnx
 adb push ref/depth_small_224x168/model.onnx /data/local/tmp/red_eye/depth_small.onnx
 adb push ref/moonshine_tiny_2s/commands.txt /data/local/tmp/red_eye/moonshine/   # and encoder/, decoder/
-adb shell "mkdir -p /data/local/tmp/code_sight && cp /data/local/tmp/red_eye/yolox_nano.safetensors /data/local/tmp/code_sight/"
+adb shell "mkdir -p /data/local/tmp/code_rain && cp /data/local/tmp/red_eye/yolox_nano.safetensors /data/local/tmp/code_rain/"
 ```
 
 Then, each session:
 ```sh
 cargo apk run --manifest-path red-eye/Cargo.toml --release --lib --no-logcat
-cargo apk run --manifest-path code-sight/Cargo.toml --release --lib --no-logcat
+cargo apk run --manifest-path code-rain/Cargo.toml --release --lib --no-logcat
 tools/quest_setup.sh --wifi       # grants, simulated wearing, awake on USB, adb over Wi-Fi
-adb logcat -v time | grep -E "red_eye|code_sight"
+adb logcat -v time | grep -E "red_eye|code_rain"
 ```
 
 Every five seconds each app logs `render X Hz | detect Y Hz, latency Z ms
@@ -123,7 +123,7 @@ TASKS.md has the list and the reasoning. In short:
   Adreno work raises it.
 - RedEye's outline: the cut follows the detector's box, so a loose box
   takes in what is behind (TASKS.md items 4 and 6).
-- CodeSight worn: how the code reads on surfaces, the seams on curved
+- CodeRain worn: how the code reads on surfaces, the seams on curved
   objects, the floors' flow; silhouettes for people.
 - Voice and the jolt limit need tuning by someone wearing the headset.
 

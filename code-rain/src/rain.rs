@@ -1,5 +1,5 @@
 //! The falling code on one plane (`shaders/rain.wgsl`): over the camera
-//! image's place in each eye, read from the camera image itself. CodeSight
+//! image's place in each eye, read from the camera image itself. CodeRain
 //! draws it until the headset's depth puts the code on the room's surfaces
 //! ([`crate::surface`]).
 

@@ -1,4 +1,4 @@
-//! How CodeSight comes up: black, then the code raining in over the black,
+//! How CodeRain comes up: black, then the code raining in over the black,
 //! and only then the room appearing under it, as if seen through the code.
 
 /// How the view looks at a moment of the start.

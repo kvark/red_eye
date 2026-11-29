@@ -1,4 +1,4 @@
-//! CodeSight in the MAR shell: the green world, and the code raining over
+//! CodeRain in the MAR shell: the green world, and the code raining over
 //! it, read from the camera.
 
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use crate::objects::{self, Mark};
 use crate::rain::{RainPass, Style};
 use crate::surface::SurfacePass;
 
-pub struct CodeSight {
+pub struct CodeRain {
     /// Holds the camera's latest image, which the code is read from.
     camera: GradePass,
     /// The code on one plane, until the headset's depth arrives; then on
@@ -39,13 +39,13 @@ pub struct CodeSight {
     seen: bool,
 }
 
-impl Vision for CodeSight {
+impl Vision for CodeRain {
     fn config() -> Config {
         Config {
-            name: "CodeSight",
-            log_tag: "code_sight",
-            package: "rust.code_sight_xr",
-            data_dir: "/data/local/tmp/code_sight",
+            name: "CodeRain",
+            log_tag: "code_rain",
+            package: "rust.code_rain_xr",
+            data_dir: "/data/local/tmp/code_rain",
         }
     }
 
@@ -169,5 +169,5 @@ impl Vision for CodeSight {
 
 #[ndk_glue::main]
 pub fn main() {
-    mar_shell::run::<CodeSight>();
+    mar_shell::run::<CodeRain>();
 }

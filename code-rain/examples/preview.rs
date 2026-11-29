@@ -1,15 +1,15 @@
-//! CodeSight over a photo, as PNGs at a few moments: the photo graded
+//! CodeRain over a photo, as PNGs at a few moments: the photo graded
 //! through the passthrough's green map, with the code over it.
 //!
 //! ```text
-//! cargo run --release -p code-sight --example preview -- ref/dog.jpg out
+//! cargo run --release -p code-rain --example preview -- ref/dog.jpg out
 //! ```
 
 use std::path::Path;
 
 use blade_graphics as gpu;
-use code_sight::look;
-use code_sight::rain::{RainPass, Style};
+use code_rain::look;
+use code_rain::rain::{RainPass, Style};
 use mar_core::frame::{Eye, Frame};
 use mar_core::grade::Grade;
 use mar_core::render::{GradePass, Overlay, Placement};

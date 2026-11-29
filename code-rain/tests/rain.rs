@@ -1,13 +1,13 @@
 //! The code on the GPU. It needs a Vulkan device; lavapipe is enough:
 //!
 //! ```text
-//! cargo test -p code-sight -- --include-ignored
+//! cargo test -p code-rain -- --include-ignored
 //! ```
 
 use blade_graphics as gpu;
-use code_sight::objects::Mark;
-use code_sight::rain::{RainPass, Style};
-use code_sight::surface::SurfacePass;
+use code_rain::objects::Mark;
+use code_rain::rain::{RainPass, Style};
+use code_rain::surface::SurfacePass;
 use mar_core::frame::{Eye, Frame};
 use mar_core::grade::Grade;
 use mar_core::perception::environment::{DepthView, EnvironmentDepth};

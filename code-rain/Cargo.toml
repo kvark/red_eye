@@ -1,6 +1,6 @@
 [package]
-name = "code-sight"
-description = "CodeSight: the world seen as falling green code, a MAR app"
+name = "code-rain"
+description = "CodeRain: the world seen as falling green code, a MAR app"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ publish.workspace = true
 
 # A cdylib for the APK, and an rlib so its tests build on a desktop.
 [lib]
-name = "code_sight"
+name = "code_rain"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
@@ -31,11 +31,11 @@ image.workspace = true
 workspace = true
 
 [package.metadata.android]
-package = "rust.code_sight_xr"
+package = "rust.code_rain_xr"
 build_targets = ["aarch64-linux-android"]
 # libopenxr_loader.so lives here; Blade's Android examples ship it.
 runtime_libs = "../../blade/examples-android/libs"
-label = "CodeSight"
+label = "CodeRain"
 
 [package.metadata.android.sdk]
 # As RedEye: 34 for the Passthrough Camera API, with NDK r27.
@@ -77,14 +77,14 @@ required = false
 name = "com.oculus.permission.USE_SCENE"
 
 [package.metadata.android.application]
-label = "CodeSight"
+label = "CodeRain"
 
 [[package.metadata.android.application.meta_data]]
 name = "com.oculus.vr.focusaware"
 value = "true"
 
 [package.metadata.android.application.activity]
-label = "CodeSight"
+label = "CodeRain"
 theme = "@android:style/Theme.Black.NoTitleBar.Fullscreen"
 config_changes = "density|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|uiMode"
 launch_mode = "singleTask"

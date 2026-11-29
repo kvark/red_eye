@@ -368,10 +368,10 @@ The plan, as it was:
   as marks swimming), and whether placement error over a few metres is
   tolerable.
 
-## 10. CodeSight: the world seen as code
+## 10. CodeRain: the world seen as code
 
 **Status: first prototype, running on the Quest at 72 Hz.** A second app,
-`code-sight`, on the same shell and core:
+`code-rain`, on the same shell and core:
 - The compositor's passthrough is graded a dark green (`look::green_lut`).
 - Code rains in columns of glyphs, two drops a column at their own
   speeds (`shaders/code.wgsl`). The camera image modulates it: brighter
@@ -408,7 +408,7 @@ Next:
   a curved object's facing crosses from one axis to the next; floors'
   flow snapping when the wearer turns past 45 degrees.
 - People and objects as code: **first take done** (`objects.rs`). With a
-  detector in `/data/local/tmp/code_sight` (YOLOX-Nano: light enough to
+  detector in `/data/local/tmp/code_rain` (YOLOX-Nano: light enough to
   keep 72 Hz at 10 Hz detection), each confirmed track is ranged through
   the headset's depth over its box. A glyph cell is part of an object when
   its middle falls in the box, as the camera saw it at detection, and

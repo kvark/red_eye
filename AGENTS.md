@@ -11,7 +11,7 @@ integration of both on a Quest.
 The first app is **RedEye**, T-800 style augmented vision: the world graded
 red, objects detected, tracked, ranged and outlined, and a HUD in the
 films' visual grammar, with targets named by voice. The second,
-**CodeSight**, is a green "seeing the code" view inspired by a different
+**CodeRain**, is a green "seeing the code" view inspired by a different
 film, on the same stack: a first prototype. Each app is an original take on a look; no film's assets,
 glyph sets or characters are reproduced.
 
@@ -56,8 +56,8 @@ is a crate implementing `mar_shell::Vision`, built into an APK of its own.
 | `red-eye/src/hud/` | RedEye's HUD: mechanics as time-driven state, named target and its match, the T2-style panels |
 | `red-eye/examples/hud.rs` | Detector, tracker, a named target and the HUD over a photo, to PNGs |
 | `red-eye/src/effects.rs`, `target.rs` | Boot, damage and shutdown looks; the named target remembered in the world |
-| `code-sight/src/` | CodeSight as a `Vision`: the passthrough graded dark green, code raining over it read from the camera image (`shaders/code.wgsl`), on the room's surfaces from the headset's depth (`surface.rs`), or on one plane until then (`rain.rs`) |
-| `code-sight/examples/preview.rs` | The code over a photo, to PNGs |
+| `code-rain/src/` | CodeRain as a `Vision`: the passthrough graded dark green, code raining over it read from the camera image (`shaders/code.wgsl`), on the room's surfaces from the headset's depth (`surface.rs`), or on one plane until then (`rain.rs`) |
+| `code-rain/examples/preview.rs` | The code over a photo, to PNGs |
 | `tools/` | Python host tooling: model fetch and preparation, references |
 
 ## Commands
@@ -80,9 +80,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --target aarch64-linux-android -p mar-shell -p red-eye -- -D warnings
 # Device (needs Android SDK 34, NDK r27, cargo-apk, and Blade cloned at ../blade):
 cargo apk run --manifest-path red-eye/Cargo.toml --release --lib --no-logcat
-cargo apk run --manifest-path code-sight/Cargo.toml --release --lib --no-logcat   # CodeSight
-adb shell pm grant rust.code_sight_xr horizonos.permission.HEADSET_CAMERA
-adb shell "mkdir -p /data/local/tmp/code_sight && cp /data/local/tmp/red_eye/yolox_nano.safetensors /data/local/tmp/code_sight/"   # people and things as code
+cargo apk run --manifest-path code-rain/Cargo.toml --release --lib --no-logcat   # CodeRain
+adb shell pm grant rust.code_rain_xr horizonos.permission.HEADSET_CAMERA
+adb shell "mkdir -p /data/local/tmp/code_rain && cp /data/local/tmp/red_eye/yolox_nano.safetensors /data/local/tmp/code_rain/"   # people and things as code
 adb shell pm grant rust.red_eye_xr horizonos.permission.HEADSET_CAMERA
 adb shell pm grant rust.red_eye_xr com.oculus.permission.USE_SCENE   # the headset's depth, for ranges
 adb shell pm grant rust.red_eye_xr android.permission.RECORD_AUDIO   # voice commands

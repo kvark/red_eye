@@ -417,7 +417,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "code-sight"
+name = "code-rain"
 version = "0.1.0"
 dependencies = [
  "blade-graphics",

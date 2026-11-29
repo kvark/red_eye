@@ -1,4 +1,4 @@
-//! CodeSight: the world seen as falling green code, a MAR app.
+//! CodeRain: the world seen as falling green code, a MAR app.
 //!
 //! An original take on a "seeing the code" look: the passthrough dimmed to
 //! a dark green, and over it columns of glyphs raining down, brighter and
@@ -10,8 +10,8 @@
 //! `mar-core`'s.
 //!
 //! ```text
-//! cargo apk run --manifest-path code-sight/Cargo.toml --release --lib --no-logcat
-//! adb shell pm grant rust.code_sight_xr horizonos.permission.HEADSET_CAMERA
+//! cargo apk run --manifest-path code-rain/Cargo.toml --release --lib --no-logcat
+//! adb shell pm grant rust.code_rain_xr horizonos.permission.HEADSET_CAMERA
 //! ```
 
 pub mod boot;

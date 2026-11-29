@@ -1,4 +1,4 @@
-// What every CodeSight pass shares: the glyphs, and the code at a spot of
+// What every CodeRain pass shares: the glyphs, and the code at a spot of
 // the camera image's grid. A pass includes this after its own `Params`,
 // which must have `grid`, `head` and `trail` as `rain.wgsl` describes them.
 //

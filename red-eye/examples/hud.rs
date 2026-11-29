@@ -171,7 +171,7 @@ fn main() {
             .collect();
         let silhouettes = depth.as_ref().map(|depth| {
             let image = dense::luma_map(&frame, depth.width, depth.height);
-            let mask = dense::silhouettes(&boxes, depth, Some(&image), 320, 240);
+            let mask = dense::silhouettes(&boxes, depth, Some(&image), None, 320, 240);
             (grid(&frame, &mask, depth), mask)
         });
         let mut wire = silhouettes.as_ref().and_then(|(fields, mask)| {

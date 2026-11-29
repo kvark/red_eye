@@ -12,7 +12,7 @@ use mar_core::perception::dense::{self, DepthMap, Mask};
 use mar_core::perception::environment::{self, EnvironmentDepth};
 use mar_core::perception::slices::{self, Anchor, InverseFit};
 use mar_core::perception::track::TrackId;
-use mar_core::projection::{self, CameraModel, Pose, Vec3};
+use mar_core::projection::{self, CameraModel, Pose, Vec3, rotate};
 
 /// Headset depth samples over the silhouette, which range the object.
 const SILHOUETTE_SAMPLES: usize = 64;
@@ -26,6 +26,12 @@ const SMOOTHING_RADIUS: u32 = 2;
 /// fixed spacing holds the grid still, but an object that has grown or
 /// shrunk far enough (walked up to, walked away from) needs a new one.
 const SLICES_SPAN: std::ops::RangeInclusive<f32> = 6.0..=24.0;
+
+/// How much farther than the object (a share of its depth, and metres more)
+/// the headset must sense a pixel's surface for it to be behind the object:
+/// enough to clear the object's own depth and the depth's coarse edges.
+const BEHIND: f32 = 0.3;
+const BEHIND_MARGIN: f32 = 0.15;
 
 /// Mask pixels between the mesh's vertices: every other one is plenty at
 /// the depth's resolution, and keeps the mesh to a few thousand triangles.
@@ -97,10 +103,26 @@ pub struct Outline {
 /// world, with a grid fixed to it there. `None` without a silhouette.
 pub fn cut(job: &Job) -> Option<Outline> {
     let (relative, camera, head, rect) = (&job.relative, &job.camera, &job.head, job.rect);
+    // What the headset's depth puts well behind the object, as ranged over
+    // its box, is background before the cut starts.
+    let boxed = job.environment.as_ref().and_then(|(environment, at)| {
+        environment::object_depth(environment, camera, at, rect).map(|(s, _)| (environment, s))
+    });
+    let behind = boxed.map(|(environment, s)| {
+        let origin = head.apply(camera.position);
+        move |_: u8, u: f32, v: f32| {
+            let ray = rotate(head.orientation, camera.ray([u, v]));
+            let at = [0, 1, 2].map(|k| origin[k] + s * ray[k]);
+            environment
+                .sample(0, at)
+                .is_some_and(|(sensed, ahead)| sensed > ahead * (1.0 + BEHIND) + BEHIND_MARGIN)
+        }
+    });
     let mask = dense::silhouettes(
         &[(1, rect)],
         relative,
         job.image.as_ref(),
+        behind.as_ref().map(|b| b as &dyn Fn(u8, f32, f32) -> bool),
         relative.width,
         relative.height,
     );
@@ -315,5 +337,82 @@ mod tests {
         })
         .unwrap();
         assert_eq!(again.grid.anchor, outline.grid.anchor);
+    }
+
+    #[test]
+    fn a_loose_box_keeps_what_the_headset_puts_behind_out() {
+        use mar_core::perception::environment::DepthView;
+        // The head at eye height looking down -z, the camera with it.
+        let head = Pose {
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            position: [0.0, 1.6, 0.0],
+        };
+        let camera = CameraModel {
+            focal: [500.0, 500.0],
+            principal: [320.0, 240.0],
+            size: [640, 480],
+            orientation: [1.0, 0.0, 0.0, 0.0],
+            position: [0.0; 3],
+        };
+        // The headset's depth: an object a metre off over the left of the
+        // view's middle, a wall at 3 m everywhere else, seen 90 degrees
+        // across from the head.
+        let (w, h) = (96usize, 96usize);
+        let raw = (0..2 * w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w % h);
+                let tx = 2.0 * (x as f32 + 0.5) / w as f32 - 1.0;
+                let ty = 1.0 - 2.0 * (y as f32 + 0.5) / h as f32;
+                let near = (-0.3..0.1).contains(&tx) && (-0.3..0.3).contains(&ty);
+                1.0 - 0.1 / if near { 1.0 } else { 3.0 }
+            })
+            .collect();
+        let quarter = std::f32::consts::FRAC_PI_4;
+        let view = DepthView {
+            pose: head,
+            fov: [-quarter, quarter, quarter, -quarter],
+        };
+        let environment = EnvironmentDepth {
+            size: [w as u32, h as u32],
+            raw,
+            views: [view; 2],
+            near: 0.1,
+            far: f32::INFINITY,
+        };
+        // A box over the object and the wall to its right; relative depth
+        // that cannot tell them apart.
+        let mut relative = DepthMap::new(64, 48);
+        relative.fill(|_, _| 1.0);
+        let job = Job {
+            track: 3,
+            label: "teddy bear".into(),
+            rect: Rect::new(0.25, 0.25, 0.75, 0.75),
+            relative,
+            image: None,
+            environment: Some((environment, head)),
+            camera,
+            head,
+            fit: None,
+            refit: false,
+            distance: 1.0,
+            grid: None,
+            dump: false,
+        };
+        let outline = cut(&job).expect("an outline");
+        // The wall is 0.1 m right of the head's line at a metre off and
+        // beyond, which on the camera is right of 0.1 * 500 / 640 of the
+        // image past its middle; the object's mesh stays left of it.
+        let world = |v: &[f32; 4]| head.inverse_apply([v[0], v[1], v[2]]);
+        let rightmost = outline
+            .mesh
+            .iter()
+            .filter(|v| v[3] == 1.0)
+            .map(|v| {
+                let p = world(v);
+                p[0] / -p[2]
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(rightmost.is_finite(), "no object");
+        assert!(rightmost < 0.15, "the wall is in the outline: {rightmost}");
     }
 }

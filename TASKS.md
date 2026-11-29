@@ -249,6 +249,14 @@ because the lines come from interpolated values.
   every confirmed track is. Contours divide the depth range inside the
   outlines into eight and drift slowly.
 - Next: see it on the headset; RF-DETR-Seg-Nano masks (item 4).
+- A loose box takes in what is behind its object, and where relative
+  depth meets it softly the cut flooded into it (the bear's outline took in
+  part of the bed). The headset's depth now seeds such pixels as background
+  before the cut: a pixel is behind when the sensed surface where its ray
+  reaches the object's depth (ranged over the box) is 30% and 15 cm
+  farther. Test: a box over an object and the wall beside it, with flat
+  relative depth, cuts out the object only (without the seeds, the wall
+  too).
 
 ## 7. HUD mechanics
 

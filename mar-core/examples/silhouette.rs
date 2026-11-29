@@ -130,6 +130,7 @@ fn main() {
             &[(1, scene.rect)],
             &scene.depth,
             scene.image.as_ref(),
+            None,
             mw,
             mh,
         );

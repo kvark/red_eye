@@ -98,10 +98,18 @@ impl DepthMap {
 ///
 /// Boxes are painted largest first, so a small object in front of a large
 /// one keeps its own id. Ids are each box's `id`.
+///
+/// `behind`, given a box's id and a pixel (normalised image coordinates),
+/// says whether what the pixel sees is well behind that box's object, by
+/// a measure of its own: the headset's metric depth, say. Such pixels in
+/// the box are background from the start. A loose box holds a good deal of
+/// what is behind its object, and relative depth alone can let the object
+/// flood into it where the two meet softly.
 pub fn silhouettes(
     boxes: &[(u8, super::Rect)],
     depth: &DepthMap,
     image: Option<&DepthMap>,
+    behind: Option<&dyn Fn(u8, f32, f32) -> bool>,
     width: u32,
     height: u32,
 ) -> Mask {
@@ -110,7 +118,9 @@ pub fn silhouettes(
     let area = |r: &super::Rect| (r.max[0] - r.min[0]) * (r.max[1] - r.min[1]);
     order.sort_by(|a, b| area(&b.1).total_cmp(&area(&a.1)));
     for &&(id, rect) in &order {
-        for index in silhouette(rect, depth, image, width, height) {
+        let behind = behind.map(|behind| move |u: f32, v: f32| behind(id, u, v));
+        let behind = behind.as_ref().map(|b| b as &dyn Fn(f32, f32) -> bool);
+        for index in silhouette(rect, depth, image, behind, width, height) {
             mask.ids[index] = id;
         }
     }
@@ -147,6 +157,7 @@ fn silhouette(
     rect: super::Rect,
     depth: &DepthMap,
     image: Option<&DepthMap>,
+    behind: Option<&dyn Fn(f32, f32) -> bool>,
     width: u32,
     height: u32,
 ) -> Vec<usize> {
@@ -279,6 +290,16 @@ fn silhouette(
             queue.push((Reverse(0u32), i));
         }
     };
+    // What is known to be behind the object is background before anything
+    // else, so none of it seeds the object either.
+    if let Some(behind) = behind {
+        for i in (0..w * h).filter(|&i| in_box[i]) {
+            let (u, v) = uv(i);
+            if behind(u, v) {
+                seed(i, AROUND, &mut queue);
+            }
+        }
+    }
     for &(i, _) in seeds {
         seed(i, OBJECT, &mut queue);
     }
@@ -450,7 +471,14 @@ mod tests {
         // of the image, which the box over the whole width half covers.
         let mut depth = DepthMap::new(8, 8);
         depth.fill(|u, v| if u < 0.5 && v > 0.25 { 5.0 } else { 1.0 });
-        let mask = silhouettes(&[(7, Rect::new(0.0, 0.25, 1.0, 1.0))], &depth, None, 8, 8);
+        let mask = silhouettes(
+            &[(7, Rect::new(0.0, 0.25, 1.0, 1.0))],
+            &depth,
+            None,
+            None,
+            8,
+            8,
+        );
         for y in 0..8 {
             for x in 0..8 {
                 let expected = if x < 4 && y >= 2 { 7 } else { 0 };
@@ -480,7 +508,14 @@ mod tests {
     fn a_silhouette_is_the_whole_object_and_nothing_beside_it() {
         let mut depth = DepthMap::new(96, 96);
         depth.fill(toy_in_a_tray);
-        let mask = silhouettes(&[(1, Rect::new(0.08, 0.1, 0.9, 0.9))], &depth, None, 96, 96);
+        let mask = silhouettes(
+            &[(1, Rect::new(0.08, 0.1, 0.9, 0.9))],
+            &depth,
+            None,
+            None,
+            96,
+            96,
+        );
         let (mut object, mut found, mut stray) = (0, 0, 0);
         for y in 0..96 {
             for x in 0..96 {
@@ -508,7 +543,14 @@ mod tests {
             let d = ((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt();
             if (0.1..0.3).contains(&d) { 4.0 } else { 1.0 }
         });
-        let mask = silhouettes(&[(1, Rect::new(0.1, 0.1, 0.9, 0.9))], &depth, None, 64, 64);
+        let mask = silhouettes(
+            &[(1, Rect::new(0.1, 0.1, 0.9, 0.9))],
+            &depth,
+            None,
+            None,
+            64,
+            64,
+        );
         assert_eq!(mask.ids[32 * 64 + 32], 0, "the far wall seen through it");
         assert_eq!(mask.ids[32 * 64 + 45], 1, "the ring itself");
         assert_eq!(mask.ids[8 * 64 + 8], 0, "outside the ring");
@@ -523,7 +565,14 @@ mod tests {
                 1.0
             }
         });
-        let mask = silhouettes(&[(1, Rect::new(0.1, 0.1, 0.9, 0.9))], &depth, None, 64, 64);
+        let mask = silhouettes(
+            &[(1, Rect::new(0.1, 0.1, 0.9, 0.9))],
+            &depth,
+            None,
+            None,
+            64,
+            64,
+        );
         assert_eq!(mask.ids[32 * 64 + 32], 1, "the dimple is part of it");
     }
 
@@ -538,7 +587,7 @@ mod tests {
         let object = |u: f32, v: f32| (u - 0.5).abs() < 0.2 && (v - 0.5).abs() < 0.25;
         image.fill(|u, v| if object(u, v) { 0.15 } else { 0.8 });
         let rect = Rect::new(0.2, 0.2, 0.8, 0.8);
-        let mask = silhouettes(&[(1, rect)], &depth, Some(&image), 64, 64);
+        let mask = silhouettes(&[(1, rect)], &depth, Some(&image), None, 64, 64);
         let (mut wrong, mut total) = (0, 0);
         for y in 0..64 {
             for x in 0..64 {
@@ -594,6 +643,30 @@ mod tests {
     }
 
     #[test]
+    fn what_is_known_to_be_behind_stays_background() {
+        // A loose box over an object on its left half, and on its right
+        // something behind it at a depth the relative depth cannot tell
+        // apart: with nothing else to go on, the object floods into it.
+        let mut depth = DepthMap::new(64, 64);
+        depth.fill(|_, _| 1.0);
+        let rect = Rect::new(0.1, 0.2, 0.9, 0.8);
+        let right = |mask: &Mask| {
+            (0..64 * 64)
+                .filter(|&i| mask.ids[i] == 1 && (i % 64) as f32 / 64.0 > 0.6)
+                .count()
+        };
+        let blind = silhouettes(&[(1, rect)], &depth, None, None, 64, 64);
+        assert!(right(&blind) > 100, "{}", right(&blind));
+        // Told what is behind, the right half stays background. (Where
+        // the object's flood and the background's meet on the left is a
+        // tie, with depth this even and no image.)
+        let behind = |_: u8, u: f32, _: f32| u > 0.55;
+        let told = silhouettes(&[(1, rect)], &depth, None, Some(&behind), 64, 64);
+        assert_eq!(right(&told), 0);
+        assert!(told.ids.contains(&1), "the object is gone");
+    }
+
+    #[test]
     fn smaller_boxes_paint_over_larger_ones() {
         let mut depth = DepthMap::new(4, 4);
         depth.fill(|_, _| 2.0);
@@ -603,6 +676,7 @@ mod tests {
                 (2, Rect::new(0.0, 0.0, 1.0, 1.0)),
             ],
             &depth,
+            None,
             None,
             4,
             4,

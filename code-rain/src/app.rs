@@ -17,8 +17,10 @@ use crate::rain::{RainPass, Style};
 use crate::surface::SurfacePass;
 
 pub struct CodeRain {
-    /// Holds the camera's latest image, which the code is read from.
+    /// Holds the camera's latest image, which the code is read from, and
+    /// the head's pose when it was taken.
     camera: GradePass,
+    camera_head: Option<Pose>,
     /// The code on one plane, until the headset's depth arrives; then on
     /// the room's surfaces.
     rain: RainPass,
@@ -52,6 +54,7 @@ impl Vision for CodeRain {
     fn new(context: &Arc<gpu::Context>, format: gpu::TextureFormat) -> Self {
         Self {
             camera: GradePass::new(context, format, CAPTURE_SIZE),
+            camera_head: None,
             rain: RainPass::new(context, format),
             surface: SurfacePass::new(context, format),
             style: Style::default(),
@@ -84,6 +87,7 @@ impl Vision for CodeRain {
         self.start = boot::start(senses.time - started);
         if let Some(frame) = senses.frame {
             self.camera.upload(context, encoder, frame);
+            self.camera_head = senses.frame_head;
             self.seen = true;
         }
         // The room's surfaces: the GPU meshes each eye's own depth.
@@ -93,12 +97,13 @@ impl Vision for CodeRain {
             self.surface.upload(context, depth);
         }
         // People and things as code, each at its depth, ranged through the
-        // headset's depth over its box.
+        // headset's depth over its box, along rays from where it was found.
         if (senses.tracks_changed || senses.environment_changed)
             && let (Some((depth, head)), Some(camera)) = (senses.environment, senses.camera)
         {
+            let found = senses.tracks_head.as_ref().unwrap_or(head);
             self.marks = objects::marks(senses.tracks, |t| {
-                environment::object_depth(depth, camera, head, t.rect).map(|(s, _)| s)
+                environment::object_depth(depth, camera, found, t.rect).map(|(s, _)| s)
             });
             self.detected = senses.tracks_head;
         }
@@ -136,6 +141,7 @@ impl Vision for CodeRain {
                 eye.fov,
                 &eye.head,
                 camera,
+                self.camera_head.as_ref().unwrap_or(&eye.head),
                 &self.marks,
                 self.detected.as_ref().unwrap_or(&eye.head),
                 &style,
@@ -147,7 +153,7 @@ impl Vision for CodeRain {
         self.rain.draw(
             pass,
             self.camera.luma(),
-            eye.placement,
+            eye.place(self.camera_head.as_ref()),
             CAPTURE_SIZE,
             &style,
             self.time,

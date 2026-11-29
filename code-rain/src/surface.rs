@@ -172,8 +172,11 @@ impl SurfacePass {
     /// Draw for eye `index` (its depth layer, or the last one there is) at
     /// `eye` with the frustum `fov` (`[left, right, up, down]` angles in
     /// radians), the head at `head`. `luma` is the latest image of
-    /// `camera`, which the code reads the scene from. `marks` are the
-    /// objects to show as code, as detected with the head at `detected`.
+    /// `camera`, which the code reads the scene from, taken with the head
+    /// at `captured`: the surfaces are where they are in the world, and
+    /// read through that pose, each shows what the camera saw of it. `marks`
+    /// are the objects to show as code, as detected with the head at
+    /// `detected`.
     pub fn draw(
         &self,
         pass: &mut gpu::RenderCommandEncoder,
@@ -183,6 +186,7 @@ impl SurfacePass {
         fov: [f32; 4],
         head: &Pose,
         camera: &CameraModel,
+        captured: &Pose,
         marks: &[Mark],
         detected: &Pose,
         style: &Style,
@@ -219,7 +223,7 @@ impl SurfacePass {
                 params: Params {
                     view: world_to_view(eye),
                     fov: fov.map(f32::tan),
-                    image: camera.image_from_world(head),
+                    image: camera.image_from_world(captured),
                     origin: [at[0], at[1], at[2], style.cell_angle(camera)],
                     flow: [fx, fz, style.aspect, SMALLEST_CELL],
                     grid: [

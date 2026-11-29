@@ -166,6 +166,8 @@ struct Surfaces<'a> {
     marks: &'a [Mark],
     index: usize,
     head: Pose,
+    /// Where the head was when the camera took `frame`.
+    captured: Pose,
     time: f32,
 }
 
@@ -189,6 +191,7 @@ impl Overlay for Surfaces<'_> {
             fov,
             &self.head,
             &self.model,
+            &self.captured,
             self.marks,
             &self.head,
             &style,
@@ -219,10 +222,26 @@ fn render_marked(
     head: Pose,
     time: f32,
 ) -> (Vec<u8>, u32) {
+    render_scene(depth, marks, index, head, head, |_, _| 200, time)
+}
+
+/// [`render_marked`] over a scene of `luma(x, y)` the camera took with the
+/// head at `captured`, the eye at `head`.
+fn render_scene(
+    depth: &EnvironmentDepth,
+    marks: &[Mark],
+    index: usize,
+    head: Pose,
+    captured: Pose,
+    luma: impl Fn(u32, u32) -> u8,
+    time: f32,
+) -> (Vec<u8>, u32) {
     let context = mar_core::init_context(None).expect("no GPU");
     let w = 320u32;
     let mut frame = Frame::new(w, w, Eye::Left);
-    frame.luma_mut().fill(200);
+    for (i, value) in frame.luma_mut().iter_mut().enumerate() {
+        *value = luma(i as u32 % w, i as u32 / w);
+    }
     let model = CameraModel {
         focal: [w as f32 / 2.0; 2],
         principal: [w as f32 / 2.0; 2],
@@ -242,6 +261,7 @@ fn render_marked(
         marks,
         index,
         head,
+        captured,
         time,
     };
     let pixels = mar_core::render::render_offscreen(
@@ -300,6 +320,45 @@ fn the_code_lies_on_sensed_surfaces() {
         assert!(sensed > 1000, "eye {index}: too little code: {sensed}");
         assert_eq!(unsensed, 0, "eye {index}: code where nothing was sensed");
     }
+}
+
+/// The code shows what the camera saw where it saw it: an edge the camera
+/// took dead ahead stays on the wall where it is after the head has turned
+/// right since, so it shows left of the view's middle, and not in the
+/// middle, as reading the image through the head's pose now would put it.
+#[test]
+#[ignore = "requires a working GPU context"]
+fn the_code_reads_the_scene_where_the_camera_saw_it() {
+    let depth = wall_depth(2.0, |_, _| true);
+    // Taken looking straight ahead: bright on the left, dark on the right,
+    // the edge down the middle of the image.
+    let edge = |x: u32, _: u32| if x < 160 { 220 } else { 20 };
+    let ahead = Pose::IDENTITY;
+    // Shown with the head turned 15 degrees right.
+    let (s, c) = (7.5f32.to_radians().sin(), 7.5f32.to_radians().cos());
+    let turned = Pose {
+        orientation: [0.0, -s, 0.0, c],
+        position: [0.0; 3],
+    };
+    // The edge is 2 tan 15 degrees left of the line of sight now: 43 px
+    // left of the middle of 320 across 90 degrees.
+    let lit_near = |pixels: &[u8], w: u32, at: u32| {
+        let g = green(pixels);
+        let near = (0..w * w).filter(|&i| (i % w).abs_diff(at) <= 6 && (i / w).abs_diff(160) < 100);
+        let (lit, n) = near.fold((0, 0), |(l, n), i| (l + (g[i as usize] > 60) as u32, n + 1));
+        lit as f32 / n as f32
+    };
+    let (mut at_edge, mut at_middle) = (0.0, 0.0);
+    for time in [0.3f32, 1.1, 2.7, 4.2] {
+        let (pixels, w) = render_scene(&depth, &[], 0, turned, ahead, edge, time);
+        at_edge += lit_near(&pixels, w, 117);
+        at_middle += lit_near(&pixels, w, 160);
+    }
+    assert!(at_edge > 0.2, "too little code on the edge: {at_edge}");
+    assert!(
+        at_edge > 3.0 * at_middle,
+        "the edge shows where the head points now: on it {at_edge}, middle {at_middle}"
+    );
 }
 
 /// The glyphs are fixed to the surface: moving the head sideways moves the

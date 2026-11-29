@@ -250,6 +250,11 @@ pub struct Senses<'a> {
     pub passthrough: bool,
     /// The newest camera frame, when one arrived since the last frame.
     pub frame: Option<&'a Frame>,
+    /// The head's pose when `frame` was taken. The display draws for where
+    /// the head will be when the frame shows, tens of milliseconds after
+    /// the camera took it: read the image through this pose, not that one,
+    /// or what is read from it trails behind the world as the head turns.
+    pub frame_head: Option<Pose>,
     /// The open camera's model, when Camera2 reports its calibration.
     pub camera: Option<&'a CameraModel>,
     /// The head's pose in the XR base space, whose `y` points up, as of
@@ -272,8 +277,11 @@ pub struct Senses<'a> {
     /// The camera image the depth was made from, as luminance `0..=1` at
     /// the depth's resolution: to read the two side by side.
     pub depth_image: Option<&'a DepthMap>,
-    /// The headset's metric depth with the head pose it goes with, and
-    /// whether it changed this frame.
+    /// The headset's metric depth with the head's pose when it was
+    /// acquired, and whether it changed this frame. The depth is placed in
+    /// the world by its own views; rays through a camera image take the
+    /// pose that image was taken at (`frame_head`, `tracks_head`,
+    /// `depth_head`), not this one.
     pub environment: Option<&'a (EnvironmentDepth, Pose)>,
     pub environment_changed: bool,
     /// A voice command heard since the last frame.
@@ -918,6 +926,7 @@ impl<V: Vision> Shell<V> {
         }
 
         let camera_frame = self.source.next_frame();
+        let mut frame_head = None;
         if let Some(camera_frame) = camera_frame {
             // Where the head was when the camera took it, while the
             // runtime still remembers.
@@ -929,6 +938,7 @@ impl<V: Vision> Shell<V> {
                     position: pose.position,
                 })
             });
+            frame_head = captured;
             match captured {
                 Some(pose) => {
                     if self.captures.len() == CAPTURES_KEPT {
@@ -989,6 +999,7 @@ impl<V: Vision> Shell<V> {
             time: self.start.elapsed().as_secs_f32(),
             passthrough: layered,
             frame: camera_frame,
+            frame_head,
             camera: self.camera_model.as_ref(),
             head,
             tracks: &self.tracks,
@@ -1123,8 +1134,11 @@ impl<V: Vision> Shell<V> {
         if let (Some((depth, head)), Some(camera), Some(relative)) =
             (&self.environment_depth, &self.camera_model, &self.depth_map)
         {
+            // Rays through the relative depth's pixels from where its frame
+            // was taken.
+            let taken = self.depth_head.as_ref().unwrap_or(head);
             let agree = |d: &EnvironmentDepth| {
-                environment::agreement(d, camera, head, relative).unwrap_or(f32::NAN)
+                environment::agreement(d, camera, taken, relative).unwrap_or(f32::NAN)
             };
             info!(
                 "depth layout agreement: as is {:.2}, mirrored {:.2}, flipped {:.2}, both {:.2}",

@@ -113,7 +113,10 @@ fn read_target(path: &Path, last: &mut Option<String>) -> Option<Option<Label>> 
 
 pub struct RedEye {
     grade: Grade,
+    /// The camera's latest image, for the torn picture, and the head's
+    /// pose when it was taken.
     grade_pass: GradePass,
+    camera_head: Option<Pose>,
     box_pass: BoxPass,
     /// The outlined object's surface and grid, in the world.
     mesh: MeshPass,
@@ -262,6 +265,9 @@ impl RedEye {
         let (Some((depth, head)), Some(camera)) = (senses.environment, senses.camera) else {
             return;
         };
+        // The boxes are in the image the tracks were found in: rays through
+        // them start from where the head was then.
+        let found = senses.tracks_head.as_ref().unwrap_or(head);
         let mut ranges = HashMap::new();
         let mut depths = HashMap::new();
         let outlined = self.outlined(senses).map(|t| t.id);
@@ -274,7 +280,7 @@ impl RedEye {
             .iter()
             .filter(|t| t.is_confirmed(CONFIRM_HITS))
         {
-            let Some((s, point)) = environment::object_depth(depth, camera, head, t.rect) else {
+            let Some((s, point)) = environment::object_depth(depth, camera, found, t.rect) else {
                 continue;
             };
             let offset = [0, 1, 2].map(|i| point[i] - head.position[i]);
@@ -424,6 +430,7 @@ impl Vision for RedEye {
         Self {
             grade: Grade::passthrough(),
             grade_pass: GradePass::new(context, format, CAPTURE_SIZE),
+            camera_head: None,
             box_pass: BoxPass::new(context, format),
             mesh: MeshPass::new(context, format),
             effects: Effects::default(),
@@ -510,6 +517,7 @@ impl Vision for RedEye {
             && let Some(frame) = senses.frame
         {
             self.grade_pass.upload(context, encoder, frame);
+            self.camera_head = senses.frame_head;
         }
         self.update_exposure(senses);
         if senses.tracks_changed {
@@ -654,7 +662,7 @@ impl Vision for RedEye {
             self.grade_pass.draw_torn(
                 pass,
                 &grade,
-                eye.placement,
+                eye.place(self.camera_head.as_ref()),
                 self.time,
                 eye.linear_target,
                 look.tear,

@@ -338,7 +338,8 @@ fn mesh_draws_a_world_grid_inside_its_outline() {
             context: &blade_graphics::Context,
             _: &mut blade_graphics::CommandEncoder,
         ) {
-            self.pass.upload(context, &self.vertices, self.style, 0.0);
+            self.pass
+                .upload(context, &self.vertices, self.style, 0.0, MeshPass::FADE);
         }
         fn draw(
             &self,
@@ -390,7 +391,9 @@ fn mesh_draws_a_world_grid_inside_its_outline() {
         pass: &mut pass,
         vertices,
         style: MeshStyle {
-            anchor: [0.0, 0.0, -2.0],
+            // Half a spacing off the disc's depth: on one of the grid's
+            // planes across the view, all of it would be one line.
+            anchor: [0.0, 0.0, -2.125],
             right: [1.0, 0.0, 0.0],
             spacing: 0.25,
             fill: 0.0,

@@ -658,8 +658,9 @@ struct MeshData {
 pub struct MeshStyle {
     /// Display-referred colour and overall opacity.
     pub color: [f32; 4],
-    /// The grid's anchor and level axis in the world, and its spacing in
-    /// metres.
+    /// The grid's origin and one of its level axes in the world, and its
+    /// spacing in metres. Lines are of equal height, and of equal distance
+    /// along both level axes, this one and the one across it.
     pub anchor: [f32; 3],
     pub right: [f32; 3],
     pub spacing: f32,
@@ -698,16 +699,19 @@ struct MeshSlot {
 pub struct MeshPass {
     pipeline: gpu::RenderPipeline,
     slots: [MeshSlot; 2],
-    /// The slot holding the newest mesh, and when it arrived.
+    /// The slot holding the newest mesh, when it arrived, and how long it
+    /// takes to fade in over the last.
     current: usize,
     arrived: f32,
+    fade: f32,
     /// Over everything: a mesh of something remembered rather than seen
     /// draws fainter.
     opacity: f32,
 }
 
 impl MeshPass {
-    /// Seconds a new mesh takes to fade in over the last.
+    /// Seconds a new object's mesh takes to fade in over the last: a
+    /// moment's drawing in.
     pub const FADE: f32 = 0.3;
 
     pub fn new(context: &gpu::Context, color_format: gpu::TextureFormat) -> Self {
@@ -742,6 +746,7 @@ impl MeshPass {
             slots: [slot(), slot()],
             current: 0,
             arrived: f32::NEG_INFINITY,
+            fade: Self::FADE,
             opacity: 1.0,
         }
     }
@@ -756,14 +761,16 @@ impl MeshPass {
 
     /// Take a new mesh, a triangle list of world positions with coverage
     /// (1 on the object), at `now` seconds; the last one fades out under
-    /// it. Call once the previous submission that read the buffers is
-    /// done.
+    /// it over `fade` seconds: [`MeshPass::FADE`] for a new object, and
+    /// about the time between them for the same one sensed afresh. Call
+    /// once the previous submission that read the buffers is done.
     pub fn upload(
         &mut self,
         context: &gpu::Context,
         vertices: &[[f32; 4]],
         style: MeshStyle,
         now: f32,
+        fade: f32,
     ) {
         let next = 1 - self.current;
         let slot = &mut self.slots[next];
@@ -785,6 +792,7 @@ impl MeshPass {
         slot.style = style;
         self.current = next;
         self.arrived = now;
+        self.fade = fade;
     }
 
     /// Draw at `opacity` from now on, 1 being as styled.
@@ -811,7 +819,7 @@ impl MeshPass {
         linear_target: bool,
     ) {
         let view = crate::projection::world_to_view(eye);
-        let fade = ((now - self.arrived) / Self::FADE).clamp(0.0, 1.0);
+        let fade = ((now - self.arrived) / self.fade.max(1e-3)).clamp(0.0, 1.0);
         let previous = 1 - self.current;
         for (slot, alpha) in [(previous, 1.0 - fade), (self.current, fade)] {
             let alpha = alpha * self.opacity;

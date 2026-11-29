@@ -86,11 +86,18 @@ impl EnvironmentDepth {
         let [w, h] = self.size;
         let index = (layer * h as usize + y as usize) * w as usize + x as usize;
         let z = self.linear(*self.raw.get(index)?)?;
+        Some((self.at(layer, x, y, z), z))
+    }
+
+    /// The point `z` metres ahead of view `layer` on the ray through its
+    /// pixel `x, y`, in base space, whatever was sensed there.
+    pub fn at(&self, layer: usize, x: u32, y: u32, z: f32) -> Vec3 {
+        let [w, h] = self.size;
         let view = &self.views[layer];
         let [l, r, u, d] = view.fov.map(f32::tan);
         let uv = [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32];
         let (tx, ty) = (l + uv[0] * (r - l), u - uv[1] * (u - d));
-        Some((view.pose.apply([tx * z, ty * z, -z]), z))
+        view.pose.apply([tx * z, ty * z, -z])
     }
 
     /// The sensed distance ahead of view `layer` where `point` lands in its

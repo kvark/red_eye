@@ -3,8 +3,9 @@
 //! step to the side, and level with it. One PNG, the views side by side.
 //!
 //! The object is a bear's shape from spheres, so its depth is exact: what
-//! the lines do here is the geometry of world-fixed slices, not the
-//! depth's error.
+//! the lines do here is the geometry of the world's grid, not the depth's
+//! error. Its origin and axes are the base space's, the view from where
+//! the object was outlined looking down its -z.
 //!
 //! cargo run --release -p mar-core --example slice_views -- out/slices.png
 
@@ -114,7 +115,8 @@ impl Overlay for View<'_> {
         context: &blade_graphics::Context,
         _: &mut blade_graphics::CommandEncoder,
     ) {
-        self.pass.upload(context, &self.vertices, self.style, 0.0);
+        self.pass
+            .upload(context, &self.vertices, self.style, 0.0, MeshPass::FADE);
     }
     fn draw(&self, pass: &mut blade_graphics::RenderCommandEncoder, _: Placement, linear: bool) {
         let half = 17f32.to_radians();
@@ -131,8 +133,8 @@ fn main() {
     let target = [0.0, 0.95, -0.80];
     // Where it was outlined: standing, 0.7 m above it and 0.8 m back.
     let outlined = look_at([0.0, 1.6, 0.0], target);
-    // The grid fixed then, as the app fixes it.
-    let anchor = Anchor::facing(&outlined, [0.0, 0.95, -0.66]);
+    // The world's grid, as the app draws it.
+    let anchor = Anchor::WORLD;
     let views = [
         outlined,
         // A step to the right and forward, still looking at it.
@@ -154,7 +156,7 @@ fn main() {
             style: MeshStyle {
                 anchor: anchor.origin,
                 right: anchor.right,
-                spacing: 0.03,
+                spacing: 0.04,
                 line_px: 2.0,
                 fill: 0.06,
                 ..MeshStyle::default()

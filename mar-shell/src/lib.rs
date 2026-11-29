@@ -9,8 +9,8 @@
 //! - the left passthrough camera and its calibration, which places
 //!   camera-image overlays in each eye ([`mar_core::projection`]);
 //! - the headset's environment depth, read back each frame;
-//! - detection and tracking, monocular depth and voice commands, each on a
-//!   thread of its own sharing the GPU context, never holding up a frame;
+//! - detection and tracking, and voice commands, each on a thread of its
+//!   own sharing the GPU context, never holding up a frame;
 //! - focus: camera, microphone, passthrough and depth run only while the
 //!   app has it;
 //! - rates for the HUD and a periodic log line.
@@ -38,12 +38,10 @@ use blade_graphics as gpu;
 use log::{info, warn};
 use mar_core::frame::{Eye, Frame};
 use mar_core::perception::Detector;
-use mar_core::perception::dense::DepthMap;
-use mar_core::perception::depth::DepthAnything;
 use mar_core::perception::dfine::Dfine;
-use mar_core::perception::environment::{self, DepthView, EnvironmentDepth, Resample};
+use mar_core::perception::environment::{DepthView, EnvironmentDepth, Resample};
 use mar_core::perception::track::{Track, TrackerConfig};
-use mar_core::perception::worker::{Background, Worker};
+use mar_core::perception::worker::Worker;
 use mar_core::perception::yolox::{Config as YoloxConfig, Yolox};
 use mar_core::projection::{self, CameraModel, Pose};
 use mar_core::render::Placement;
@@ -57,16 +55,6 @@ pub const CAPTURE_SIZE: [u32; 2] = [1280, 960];
 
 /// D-FINE's input, as `tools/fetch_dfine.sh` prepares it.
 const DFINE_SIZE: [u32; 2] = [640, 480];
-
-/// Depth Anything V2 Small's input, as `tools/fetch_depth.sh 224 168`
-/// prepares it: overlays need coarse depth only, so the smallest that keeps
-/// the cameras' 4:3 in 14-pixel patches.
-const DEPTH_SIZE: [u32; 2] = [224, 168];
-
-/// Least time between depth frames: it shares the GPU with detection and
-/// the display, and its users tolerate stale depth. Every 250 ms halved the
-/// display rate on a Quest 3S.
-const DEPTH_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Upper bound on detection rate, unless a vision asks for less: the 24 Hz
 /// target. Submitting faster would only take GPU time from the display.
@@ -227,7 +215,7 @@ pub struct Config {
     pub package: &'static str,
     /// Where models and switches are pushed with `adb`:
     /// `dfine_nano.onnx` or `yolox_nano.safetensors` for detection,
-    /// `depth_small.onnx` for depth, `moonshine/` for voice.
+    /// `moonshine/` for voice.
     pub data_dir: &'static str,
 }
 
@@ -236,7 +224,6 @@ pub struct Config {
 pub struct Rates {
     pub render_hz: f32,
     pub detect_hz: f32,
-    pub depth_hz: f32,
     /// Capture to tracks, of the latest detection.
     pub detect_latency_ms: f32,
 }
@@ -267,21 +254,11 @@ pub struct Senses<'a> {
     /// head moves while a model runs; drawn placed from this pose
     /// ([`EyeView::place`]), results stay on their objects.
     pub tracks_head: Option<Pose>,
-    /// Monocular relative depth over the camera image, and whether it
-    /// changed this frame.
-    pub depth: Option<&'a DepthMap>,
-    pub depth_changed: bool,
-    /// The head's pose when the depth's frame was taken: half a second
-    /// old or more, so placing from it matters most.
-    pub depth_head: Option<Pose>,
-    /// The camera image the depth was made from, as luminance `0..=1` at
-    /// the depth's resolution: to read the two side by side.
-    pub depth_image: Option<&'a DepthMap>,
-    /// The headset's metric depth with the head's pose when it was
-    /// acquired, and whether it changed this frame. The depth is placed in
-    /// the world by its own views; rays through a camera image take the
-    /// pose that image was taken at (`frame_head`, `tracks_head`,
-    /// `depth_head`), not this one.
+    /// The headset's metric depth for each eye with the head's pose when
+    /// it was acquired, and whether it changed this frame. The depth is
+    /// placed in the world by its own views; rays through a camera image
+    /// take the pose that image was taken at (`frame_head`, `tracks_head`),
+    /// not this one.
     pub environment: Option<&'a (EnvironmentDepth, Pose)>,
     pub environment_changed: bool,
     /// A voice command heard since the last frame.
@@ -435,33 +412,6 @@ fn spawn_detector(dir: &Path, context: &Arc<gpu::Context>) -> Option<Worker> {
         },
         TrackerConfig::default(),
     ))
-}
-
-/// The depth model on a thread of its own, if it was pushed to the device.
-/// What the depth worker publishes: the depth, the camera image it was
-/// made from at its resolution, and that frame's timestamp.
-type DepthResult = (DepthMap, DepthMap, i64);
-
-fn spawn_depth(dir: &Path, context: &Arc<gpu::Context>) -> Option<Background<DepthResult>> {
-    let path = dir.join("depth_small.onnx");
-    if !path.exists() {
-        warn!("no depth model at {}; no monocular depth", path.display());
-        return None;
-    }
-    let context = Arc::clone(context);
-    Some(Background::spawn("depth", move || {
-        let mut model = DepthAnything::new(&path, DEPTH_SIZE, Some(context))?;
-        model.session().set_submission_chunks(SUBMISSION_CHUNKS);
-        info!(
-            "depth ready: Depth Anything V2 Small at {}x{}",
-            DEPTH_SIZE[0], DEPTH_SIZE[1]
-        );
-        Ok(move |frame: &Frame| {
-            let depth = model.run_frame(frame);
-            let image = mar_core::perception::dense::luma_map(frame, depth.width, depth.height);
-            (depth, image, frame.timestamp_ns)
-        })
-    }))
 }
 
 /// Place the camera image in an eye whose frustum is `[left, right, up,
@@ -661,10 +611,6 @@ struct Shell<V> {
     shown_generation: u64,
     tracks: Vec<Track>,
     detections: u64,
-    depth: Option<Background<DepthResult>>,
-    depth_map: Option<DepthMap>,
-    depth_image: Option<DepthMap>,
-    depth_head: Option<Pose>,
     tracks_head: Option<Pose>,
     /// The head's `VIEW` space, located at camera frames' capture times.
     view_space: Option<xr::Space>,
@@ -672,9 +618,6 @@ struct Shell<V> {
     captures: VecDeque<(i64, Pose)>,
     /// Frames whose head pose could not be found, for the log.
     unplaced: u32,
-    depth_generation: u64,
-    last_depth: Instant,
-    depths: u64,
     /// Voice commands, if the model was pushed.
     listener: Option<listen::Listener>,
     heard_generation: u64,
@@ -738,17 +681,10 @@ impl<V: Vision> Shell<V> {
             shown_generation: 0,
             tracks: Vec::new(),
             detections: 0,
-            depth: spawn_depth(&data_dir, context),
-            depth_map: None,
-            depth_image: None,
-            depth_head: None,
             tracks_head: None,
             view_space: context.xr_create_reference_space(xr::ReferenceSpaceType::VIEW),
             captures: VecDeque::with_capacity(CAPTURES_KEPT),
             unplaced: 0,
-            depth_generation: 0,
-            last_depth: Instant::now(),
-            depths: 0,
             listener: listen::Listener::spawn(&data_dir.join("moonshine"), context),
             heard_generation: 0,
             rates: Rates::default(),
@@ -955,12 +891,6 @@ impl<V: Vision> Shell<V> {
             {
                 self.last_detect = Instant::now();
             }
-            if let Some(depth) = &self.depth
-                && self.last_depth.elapsed() >= DEPTH_INTERVAL
-                && depth.submit(camera_frame)
-            {
-                self.last_depth = Instant::now();
-            }
         }
         let mut tracks_changed = false;
         if let Some(worker) = &self.detector
@@ -973,18 +903,6 @@ impl<V: Vision> Shell<V> {
             self.tracks = observation.tracks;
             self.tracks_head = captured(&self.captures, observation.timestamp_ns);
             tracks_changed = true;
-        }
-        let mut depth_changed = false;
-        if let Some(depth) = &self.depth
-            && depth.generation() != self.depth_generation
-            && let Some((map, image, timestamp)) = depth.latest()
-        {
-            self.depth_generation = depth.generation();
-            self.depths += 1;
-            self.depth_map = Some(map);
-            self.depth_image = Some(image);
-            self.depth_head = captured(&self.captures, timestamp);
-            depth_changed = true;
         }
         let (mut heard, mut speaking) = (None, false);
         if let Some(ref listener) = self.listener {
@@ -1005,10 +923,6 @@ impl<V: Vision> Shell<V> {
             tracks: &self.tracks,
             tracks_changed,
             tracks_head: self.tracks_head,
-            depth: self.depth_map.as_ref(),
-            depth_changed,
-            depth_head: self.depth_head,
-            depth_image: self.depth_image.as_ref(),
             environment: self.environment_depth.as_ref(),
             environment_changed,
             heard,
@@ -1115,10 +1029,9 @@ impl<V: Vision> Shell<V> {
         let secs = self.last_report.elapsed().as_secs_f64();
         self.rates.render_hz = (self.frames as f64 / secs) as f32;
         self.rates.detect_hz = (self.detections as f64 / secs) as f32;
-        self.rates.depth_hz = (self.depths as f64 / secs) as f32;
         let frames = self.frames.max(1) as f32;
         let (update_total, update_worst) = std::mem::take(&mut self.update_ms);
-        (self.frames, self.detections, self.depths) = (0, 0, 0);
+        (self.frames, self.detections) = (0, 0);
         self.last_report = Instant::now();
         self.reports += 1;
         if !self.reports.is_multiple_of(5) {
@@ -1129,33 +1042,13 @@ impl<V: Vision> Shell<V> {
             let direction = projection::rotate(head.orientation, [0.0, 0.0, -1.0]);
             depth.along(0, head.position, direction)
         });
-        // How the depth image is laid out, judged by the camera's depth: the
-        // reading that agrees with it (rank correlation) is the right one.
-        if let (Some((depth, head)), Some(camera), Some(relative)) =
-            (&self.environment_depth, &self.camera_model, &self.depth_map)
-        {
-            // Rays through the relative depth's pixels from where its frame
-            // was taken.
-            let taken = self.depth_head.as_ref().unwrap_or(head);
-            let agree = |d: &EnvironmentDepth| {
-                environment::agreement(d, camera, taken, relative).unwrap_or(f32::NAN)
-            };
-            info!(
-                "depth layout agreement: as is {:.2}, mirrored {:.2}, flipped {:.2}, both {:.2}",
-                agree(depth),
-                agree(&depth.mirrored()),
-                agree(&depth.flipped()),
-                agree(&depth.mirrored().flipped()),
-            );
-        }
         let r = self.rates;
         info!(
-            "render {:.1} Hz | detect {:.1} Hz, latency {:.1} ms | depth {:.1} Hz | \
+            "render {:.1} Hz | detect {:.1} Hz, latency {:.1} ms | \
              ahead {ahead:.2?} m | update {:.1} ms, worst {:.1} | unplaced frames {} | {}",
             r.render_hz,
             r.detect_hz,
             r.detect_latency_ms,
-            r.depth_hz,
             update_total / frames,
             update_worst,
             std::mem::take(&mut self.unplaced),
@@ -1167,7 +1060,6 @@ impl<V: Vision> Shell<V> {
         // Join the workers first: they hold the context and may be
         // mid-submit.
         drop(self.detector.take());
-        drop(self.depth.take());
         drop(self.listener.take());
         if let Some(sync) = self.last_submit.take() {
             wait_gpu(context, &sync, "the last frame");

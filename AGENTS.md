@@ -41,7 +41,7 @@ is a crate implementing `mar_shell::Vision`, built into an APK of its own.
 | `mar-core/src/perception/preprocess.rs` | Each model's `InputSpec`; GPU preprocessing into the session's input buffer, and its CPU reference |
 | `mar-core/src/perception/worker.rs` | Detector thread, and `Background` for other per-frame jobs (depth): drop frames while busy, publish the latest result |
 | `mar-core/src/perception/dense.rs` | Per-pixel results in camera-image coordinates: instance masks, depth, depth-cut silhouettes |
-| `mar-core/src/perception/depth.rs` | Depth Anything V2 Small through Meganeura's ONNX importer: relative depth |
+| `mar-core/src/perception/depth.rs` | Depth Anything V2 Small through Meganeura's ONNX importer: relative depth (no app runs it; the headset's depth is metric, per eye and free) |
 | `mar-core/src/perception/environment.rs` | The headset's metric depth (`XR_META_environment_depth`): GPU resample, read-back, object ranges |
 | `mar-core/src/voice/` | Voice commands: utterance detection, Moonshine-tiny through Meganeura's ONNX importer, decoding constrained to the command grammar |
 | `mar-core/src/hud/` | HUD building blocks: the egui canvas composited per eye, monospace text as one quad batch (`grid.rs`, copied from Starcom; keep close to it), text effects |
@@ -52,7 +52,7 @@ is a crate implementing `mar_shell::Vision`, built into an APK of its own.
 | `mar-shell/src/camera.rs` | The Camera2 passthrough camera and its calibration |
 | `mar-shell/src/microphone.rs`, `listen.rs` | AAudio microphone, and the voice thread |
 | `red-eye/src/app.rs` | RedEye as a `Vision`: grade, boxes, the outlined object's mesh, ranges, targeting by voice |
-| `red-eye/src/outline.rs` | Cutting the outlined object out of a depth frame on a worker: silhouette, range, fit to metres, world mesh and its grid |
+| `red-eye/src/outline.rs` | Cutting the outlined object out of the headset's depth on a worker: each eye's mesh of its surface, its range and size, the world grid's spacing for it |
 | `red-eye/src/hud/` | RedEye's HUD: mechanics as time-driven state, named target and its match, the T2-style panels |
 | `red-eye/examples/hud.rs` | Detector, tracker, a named target and the HUD over a photo, to PNGs |
 | `red-eye/src/effects.rs`, `target.rs` | Boot, damage and shutdown looks; the named target remembered in the world |
@@ -65,7 +65,7 @@ is a crate implementing `mar_shell::Vision`, built into an APK of its own.
 ```sh
 cargo test                                  # unit tests
 pip install -r tools/requirements.txt && tools/fetch_yolox.sh && tools/fetch_dfine.sh   # models and references into ref/
-tools/fetch_depth.sh && tools/fetch_depth.sh 224 168   # Depth Anything V2 Small, normalisation folded in
+tools/fetch_depth.sh && tools/fetch_depth.sh 224 168   # Depth Anything V2 Small, for its tests
 tools/fetch_moonshine.sh [track_the_bicycle.wav]   # Moonshine-tiny, 2 s window, and the command grammar
 cargo run --release --example voice -- ref/moonshine_tiny_2s a.wav b.wav   # what each recording commands, and how sure
 cargo test --release -- --include-ignored   # + GPU and detector tests (lavapipe: apt install mesa-vulkan-drivers)
@@ -90,7 +90,6 @@ adb shell mkdir -p /data/local/tmp/red_eye/moonshine/encoder /data/local/tmp/red
 adb push ref/moonshine_tiny_2s/commands.txt /data/local/tmp/red_eye/moonshine/   # and encoder/, decoder/ model.onnx alike
 adb shell mkdir -p /data/local/tmp/red_eye && adb push ref/yolox_nano.safetensors /data/local/tmp/red_eye/
 adb push ref/dfine_nano_640x480/model.onnx /data/local/tmp/red_eye/dfine_nano.onnx   # preferred when present
-adb push ref/depth_small_224x168/model.onnx /data/local/tmp/red_eye/depth_small.onnx   # the wireframe's depth
 adb shell "echo motorcycle > /data/local/tmp/red_eye/target"   # name a target without voice
 adb shell "echo wobble > /data/local/tmp/red_eye/effect"   # boot, wobble or shutdown, without voice
 ```

@@ -17,11 +17,13 @@ and each idea's status.
   openxr 0.21.
 - **RedEye** (`red-eye`): the red grade on the compositor's passthrough;
   D-FINE-N detection and tracking; boxes, brackets and labels at each
-  object's depth; the outlined object's surface as a world-space mesh with
-  a world-anchored grid; named targets by voice, remembered in the world,
+  object's depth; the outlined object's surface from the headset's depth
+  as a mesh per eye, with the world's grid on it; named targets by voice,
+  remembered in the world,
   pointed at when lost, with an assessment and an acquisition inset; boot,
   damage and shutdown effects; the T2-style HUD. About 50 Hz with D-FINE at
-  5 Hz and Depth Anything at 2 Hz.
+  5 Hz and Depth Anything at 2 Hz, before the outline moved to the
+  headset's depth and Depth Anything came out; to measure again.
 - **CodeRain** (`code-rain`): the passthrough dark green, and falling
   code fixed to the room's surfaces from the headset's depth, one density
   on screen near or far, people and things as dense code. 72 Hz with
@@ -40,7 +42,6 @@ rustup toolchain install stable && rustup target add aarch64-linux-android
 cargo install cargo-apk
 python3 -m venv .venv && . .venv/bin/activate && pip install -r tools/requirements.txt
 tools/fetch_yolox.sh && tools/fetch_dfine.sh      # detectors and references into ref/
-tools/fetch_depth.sh 224 168                      # Depth Anything V2 Small, for RedEye's outline
 tools/fetch_moonshine.sh                          # Moonshine-tiny and the voice grammar
 ```
 
@@ -62,7 +63,6 @@ full list):
 ```sh
 adb shell mkdir -p /data/local/tmp/red_eye/moonshine/encoder /data/local/tmp/red_eye/moonshine/decoder
 adb push ref/dfine_nano_640x480/model.onnx /data/local/tmp/red_eye/dfine_nano.onnx
-adb push ref/depth_small_224x168/model.onnx /data/local/tmp/red_eye/depth_small.onnx
 adb push ref/moonshine_tiny_2s/commands.txt /data/local/tmp/red_eye/moonshine/   # and encoder/, decoder/
 adb shell "mkdir -p /data/local/tmp/code_rain && cp /data/local/tmp/red_eye/yolox_nano.safetensors /data/local/tmp/code_rain/"
 ```
@@ -118,11 +118,11 @@ the grammar.
 ## What comes next
 
 TASKS.md has the list and the reasoning. In short:
-- RedEye's frame rate: D-FINE and Depth Anything share the GPU with the
-  display (measurements in `docs/technology.md`); Meganeura's TopK and
-  Adreno work raises it.
-- RedEye's outline: the cut follows the detector's box, so a loose box
-  takes in what is behind (TASKS.md items 4 and 6).
+- RedEye's frame rate: D-FINE shares the GPU with the display
+  (measurements in `docs/technology.md`); Meganeura's TopK and Adreno work
+  raises it.
+- RedEye's outline from the headset's depth: how its soft edges read
+  worn, and on small objects (TASKS.md item 6).
 - CodeRain worn: how the code reads on surfaces, the seams on curved
   objects, the floors' flow; silhouettes for people.
 - Voice and the jolt limit need tuning by someone wearing the headset.

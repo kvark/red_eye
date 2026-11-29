@@ -202,9 +202,37 @@ and the wireframe.
 
 ## 6. Wireframe: horizontal slices inside masks
 
-**Status: slices working on the demo photo** (`examples/hud.rs` with a
-depth model) and in the XR app, not yet seen on the headset. Worn, depth
-contours did not read as the films' traced objects. What they show is an
+**Status: from the headset's depth, on the world's grid; not yet seen
+worn.** The outlined object is cut out of the headset's own depth
+(`red-eye/src/outline.rs`), which is metric, comes for each eye every
+frame and costs our GPU nothing:
+- the object is the sensed surface inside its box, as the detector saw it,
+  within a band around the depth the box is ranged at (60% of its width
+  and 10 cm either way), and of that the largest piece joined up without a
+  step of more than 12% in depth: what is behind it, and what else is in
+  the box at its depth, fall away;
+- each eye gets a mesh of it from its own depth layer, a vertex a depth
+  pixel, cut again ten times a second on a worker; cells across a step in
+  depth are left out, and around the object the mesh sits at its middle
+  depth so the outline does not stretch back;
+- the lines are the world's grid: planes of equal height, and upright
+  planes along both of the base space's level axes, at 2, 4, 8 or 16 cm.
+  Each object's lines lie on one grid wherever and whenever it is
+  outlined, and whichever way the wearer looks, one family of upright
+  planes is not edge on: its lines bend with the surface. Lines fixed to
+  the first view instead ran along the line of sight and looked straight
+  however the surface curved (`mar-core/examples/slice_views.rs` shows it).
+
+Before, Depth Anything gave the shape over one camera's image, twice a
+second, fitted to metres against the headset's depth. It cost about 10 Hz
+of the display, was half a second stale, and the fit swung so that its
+scale was held near a prior of objects half as deep as wide: much of the
+shape it showed was that prior. Its edges did follow the camera image more
+closely than the headset's depth does; if outlines read too soft worn,
+the camera image can sharpen them without a network. What follows is the
+history.
+
+Worn, depth contours did not read as the films' traced objects. What they show is an
 outline with the edges of horizontal cuts across the object, as if it were
 sliced and you looked at each slice's outer line. Those edges are lines of
 equal height in the world, so the wireframe now contours height instead of
@@ -325,12 +353,11 @@ because the lines come from interpolated values.
 ## 9. Stereo HUD: object overlays at the object's depth
 
 **Status: done.** The outlined object's surface is a mesh in the world
-(`slices::mesh`, `render::MeshPass`): every other depth pixel over its
-silhouette at its depth in metres, drawn for each eye from that eye's pose.
-It sits at the object's depth in both eyes and holds still in the world
-between depth frames. Its grid is lines of equal height above a world
-anchor and of equal distance along a level axis, worked out per fragment. A
-new cut fades in over the last in 0.3 s.
+per eye (`render::MeshPass`), from that eye's layer of the headset's depth
+(item 6), drawn from that eye's pose. It sits at the object's depth in
+both eyes and holds still in the world between cuts. Its grid is the
+world's, worked out per fragment. A new object's mesh fades in over 0.3 s;
+the same object cut again replaces its last in 0.1 s.
 
 Boxes, brackets and labels go on a plane at each object's own depth along
 the camera's axis (from the headset's depth over its box, or over its

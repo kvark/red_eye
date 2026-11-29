@@ -73,7 +73,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let spacing = max(params.anchor.w, 1e-4);
     let width_px = params.right.w;
     let horizontal = line(offset.y / spacing, width_px);
-    let vertical = line(dot(offset, params.right.xyz) / spacing, width_px);
+    // Upright planes along both level axes: whichever way the eye looks,
+    // the planes of one of them are not edge on to it.
+    let right = params.right.xyz;
+    let across = vec3<f32>(right.z, 0.0, -right.x);
+    let vertical = max(
+        line(dot(offset, right) / spacing, width_px),
+        line(dot(offset, across) / spacing, width_px),
+    );
     let cover = in.coverage;
     let cover_px = max(fwidth(cover), 1e-6);
     if cover < 0.5 {

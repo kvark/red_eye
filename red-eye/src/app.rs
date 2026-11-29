@@ -13,10 +13,9 @@ use mar_core::grade::Grade;
 use mar_core::hud::canvas::Canvas;
 use mar_core::perception::Label;
 use mar_core::perception::environment;
-use mar_core::perception::slices;
 use mar_core::perception::track::{FocusLock, Track, TrackId};
 use mar_core::perception::worker::Background;
-use mar_core::projection::{self, Pose};
+use mar_core::projection::Pose;
 use mar_core::render::{BoxPass, EffectPass, GradePass, MeshPass, MeshStyle};
 use mar_core::voice::Command;
 use mar_shell::{CAPTURE_SIZE, Config, EyeView, Senses, Vision};
@@ -45,13 +44,11 @@ const PANEL_DISTANCE: f32 = 1.5;
 /// noisy at object edges, and a plane that jumps shakes every overlay.
 const RANGE_SMOOTHING: f32 = 0.3;
 
-/// With this file in the data directory, touching it logs the scene the
-/// outline was cut from: the depth, the camera image, the box and the
-/// mask, for `mar-core/examples/silhouette.rs` to replay on the host.
-const DUMP_SCENE_FILE: &str = "dump_scene";
-
-/// How far each fresh whole-image fit to metres moves the one in use.
-const FIT_SMOOTHING: f32 = 0.5;
+/// Seconds between cuts of the outlined object: the headset's depth comes
+/// every frame, but a still object's surface hardly changes from one to
+/// the next, and a cut takes a worker's time. Each new mesh takes this
+/// long to fade in over the last.
+const OUTLINE_INTERVAL: f32 = 0.1;
 
 /// How often the camera's brightness is checked for exposure, how much of
 /// a change each check makes, and the change worth a new colour map.
@@ -118,8 +115,9 @@ pub struct RedEye {
     grade_pass: GradePass,
     camera_head: Option<Pose>,
     box_pass: BoxPass,
-    /// The outlined object's surface and grid, in the world.
-    mesh: MeshPass,
+    /// The outlined object's surface and grid, in the world, as each eye's
+    /// depth senses it.
+    meshes: [MeshPass; 2],
     /// Booting, damage and shutting down, and how the view looks for them
     /// this frame.
     effects: Effects,
@@ -154,18 +152,15 @@ pub struct RedEye {
     time: f32,
     /// Which object the wearer attends to, held steady.
     focus: FocusLock,
-    /// Depth Anything's relative depth scaled to metres over the outlined
-    /// object, as last fitted to the headset's depth.
-    fit: Option<slices::InverseFit>,
     /// The input gain the passthrough colour map was last made with, the
     /// gain it is heading for, and when the camera was last checked.
     exposure: f32,
     exposure_target: f32,
     last_exposure: Instant,
     restyle: bool,
-    /// The outlined object's metric depth range as last sliced, for the
-    /// log.
-    sliced_depth: Option<(f32, f32)>,
+    /// The outlined object's surface's nearest and farthest, as last cut,
+    /// for the log.
+    span: Option<(f32, f32)>,
     /// The head's pose when the frames behind the boxes and the outline
     /// were taken: each is drawn from where it was seen, not where the
     /// head has carried the camera since.
@@ -176,14 +171,12 @@ pub struct RedEye {
     /// The outlined object's range and depth over its silhouette, which
     /// the HUD shows and places it at rather than its box's.
     outlined_range: Option<(TrackId, f32, f32)>,
-    /// When the scene was last dumped: the dump flag's modification time.
-    dumped_scene: Option<std::time::SystemTime>,
     /// Cutting the outline, off the display thread: whether a cut is due
-    /// (new depth, or a new object), whether it should refit the depth to
-    /// metres, and the last result applied.
+    /// (new depth, a new box, or a new object), when the last was asked
+    /// for, and the last result applied.
     outline_worker: Background<Option<Arc<Outline>>, Arc<Job>>,
     outline_due: bool,
-    refit_due: bool,
+    last_outline: f32,
     outline_generation: u64,
     /// The named target in the world, once matched, and the target it is
     /// of: naming another forgets it. When it was last fixed from its
@@ -304,115 +297,97 @@ impl RedEye {
     }
 
     /// Hand the outlined object's cut to the worker, when one is due and
-    /// the worker is free, with the depth frame it is cut from.
+    /// the worker is free, with the headset's newest depth and the box as
+    /// the detector saw it.
     fn request_outline(&mut self, senses: &Senses) {
         if !self.outline_due || !self.outline_worker.ready() {
             return;
         }
-        let (Some(relative), Some(camera)) = (senses.depth, senses.camera) else {
+        let (Some((environment, _)), Some(camera)) = (senses.environment, senses.camera) else {
             return;
         };
         let Some(outlined) = self.outlined(senses) else {
-            // A lost target's mesh stays where it was last seen.
-            if self.memory.is_none() {
-                self.mesh.clear();
-            }
             self.outline_due = false;
             return;
         };
-        // The box is from the newest frame, the depth from an older one:
-        // carry the box to where its object was in the depth's frame.
-        let rect = match (senses.tracks_head, senses.depth_head) {
-            (Some(from), Some(to)) => projection::reproject_rect(
-                camera,
-                &from,
-                &to,
-                outlined.rect,
-                self.placement_distance,
-            ),
-            _ => outlined.rect,
-        };
-        // A touch of the dump flag logs this cut's scene.
-        let flag = Path::new(DATA_DIR).join(DUMP_SCENE_FILE);
-        let stamp = std::fs::metadata(&flag).and_then(|m| m.modified()).ok();
-        let dump = stamp.is_some() && stamp != self.dumped_scene;
         let job = Arc::new(Job {
             track: outlined.id,
-            label: outlined.label.name().to_owned(),
-            rect,
-            relative: relative.clone(),
-            image: senses.depth_image.cloned(),
-            environment: senses.environment.cloned(),
+            rect: outlined.rect,
+            seen: senses.tracks_head.unwrap_or(senses.head),
             camera: *camera,
-            head: senses.depth_head.unwrap_or(senses.head),
-            fit: self.fit,
-            refit: self.refit_due,
-            distance: self.placement_distance,
+            environment: environment.clone(),
             grid: self.grid,
-            dump,
         });
         if self.outline_worker.submit(&job) {
             self.outline_due = false;
-            self.refit_due = false;
-            if dump {
-                self.dumped_scene = stamp;
+            self.last_outline = self.time;
+        }
+    }
+
+    /// Draw no outline, unless a lost target's, which stays where it was
+    /// last seen.
+    fn clear_outline(&mut self) {
+        if self.memory.is_none() {
+            for mesh in &mut self.meshes {
+                mesh.clear();
             }
         }
     }
 
     /// Apply a finished cut: range the object and move the placement plane
-    /// to it, smooth in a fresh fit to metres, keep its grid, and hand its
-    /// mesh to the mesh pass, which fades it in over the last. A cut of an
-    /// object no longer outlined is dropped. The previous frame's GPU work
-    /// is done, so the mesh pass's buffers are free.
-    fn apply_outline(&mut self, context: &gpu::Context) {
+    /// to it, keep its grid, and hand each eye's mesh to that eye's mesh
+    /// pass, which fades it in over the last. A cut of an object no longer
+    /// outlined is dropped, and a failed one leaves the last in place. The
+    /// previous frame's GPU work is done, so the mesh passes' buffers are
+    /// free.
+    fn apply_outline(&mut self, context: &gpu::Context, head: &Pose) {
         let generation = self.outline_worker.generation();
         if generation == self.outline_generation {
             return;
         }
         self.outline_generation = generation;
         let Some(Some(outline)) = self.outline_worker.latest() else {
-            self.mesh.clear();
             return;
         };
         if Some(outline.track) != self.wire_track {
             return;
         }
-        if let Some((s, point)) = outline.ranged {
-            // The silhouette's middle is a better fix on a target than its
-            // box's.
-            if Some(outline.track) == self.matched() {
-                self.remember(outline.track, point, Some(outline.size));
-                self.precise_fix = self.time;
-            }
-            let target = s.clamp(*PLACEMENT_RANGE.start(), *PLACEMENT_RANGE.end());
-            self.placement_distance += RANGE_SMOOTHING * (target - self.placement_distance);
-            let offset = [0, 1, 2].map(|i| point[i] - outline.head.position[i]);
-            let range = offset.iter().map(|v| v * v).sum::<f32>().sqrt();
-            self.outlined_range = Some(match self.outlined_range {
-                Some((id, old_range, old_depth)) if id == outline.track => (
-                    id,
-                    old_range + RANGE_SMOOTHING * (range - old_range),
-                    old_depth + RANGE_SMOOTHING * (target - old_depth),
-                ),
-                _ => (outline.track, range, target),
-            });
+        let (s, point) = outline.ranged;
+        // Its surface's middle is a better fix on a target than its box's.
+        if Some(outline.track) == self.matched() {
+            self.remember(outline.track, point, Some(outline.size));
+            self.precise_fix = self.time;
         }
-        if let Some(refit) = outline.refit {
-            self.fit = Some(match self.fit {
-                Some(old) => old.blend(&refit, FIT_SMOOTHING),
-                None => refit,
-            });
-        }
+        let target = s.clamp(*PLACEMENT_RANGE.start(), *PLACEMENT_RANGE.end());
+        self.placement_distance += RANGE_SMOOTHING * (target - self.placement_distance);
+        let offset = [0, 1, 2].map(|i| point[i] - head.position[i]);
+        let range = offset.iter().map(|v| v * v).sum::<f32>().sqrt();
+        self.outlined_range = Some(match self.outlined_range {
+            Some((id, old_range, old_depth)) if id == outline.track => (
+                id,
+                old_range + RANGE_SMOOTHING * (range - old_range),
+                old_depth + RANGE_SMOOTHING * (target - old_depth),
+            ),
+            _ => (outline.track, range, target),
+        });
+        // The same object sensed afresh replaces its last mesh quickly; a
+        // new one draws itself in.
+        let fade = if self.grid.is_some_and(|g| g.track == outline.track) {
+            OUTLINE_INTERVAL
+        } else {
+            MeshPass::FADE
+        };
         self.grid = Some(outline.grid);
-        self.sliced_depth = outline.sliced_depth;
+        self.span = Some(outline.span);
         let style = MeshStyle {
             anchor: outline.grid.anchor.origin,
             right: outline.grid.anchor.right,
             spacing: outline.grid.spacing,
             ..MeshStyle::default()
         };
-        self.mesh.upload(context, &outline.mesh, style, self.time);
+        for (pass, mesh) in self.meshes.iter_mut().zip(&outline.meshes) {
+            pass.upload(context, mesh, style, self.time, fade);
+        }
     }
 }
 
@@ -432,7 +407,10 @@ impl Vision for RedEye {
             grade_pass: GradePass::new(context, format, CAPTURE_SIZE),
             camera_head: None,
             box_pass: BoxPass::new(context, format),
-            mesh: MeshPass::new(context, format),
+            meshes: [
+                MeshPass::new(context, format),
+                MeshPass::new(context, format),
+            ],
             effects: Effects::default(),
             look: Look::CLEAR,
             effect_pass: EffectPass::new(context, format),
@@ -454,22 +432,20 @@ impl Vision for RedEye {
             last_target_poll: Instant::now() - TARGET_POLL,
             time: 0.0,
             focus: FocusLock::default(),
-            fit: None,
             exposure: 1.0,
             exposure_target: 1.0,
             last_exposure: Instant::now(),
             restyle: false,
-            sliced_depth: None,
+            span: None,
             tracks_head: None,
             wire_track: None,
             grid: None,
             outlined_range: None,
-            dumped_scene: None,
             outline_worker: Background::spawn("outline", || {
                 Ok(|job: &Arc<Job>| outline::cut(job).map(Arc::new))
             }),
             outline_due: false,
-            refit_due: false,
+            last_outline: f32::NEG_INFINITY,
             outline_generation: 0,
             memory: None,
             memory_of: None,
@@ -533,19 +509,22 @@ impl Vision for RedEye {
         if senses.tracks_changed || senses.environment_changed {
             self.update_ranges(senses);
         }
-        // The outline is cut from the depth, so it is cut again with the
-        // depth (twice a second) or for a new object, on its own thread.
+        // The outline is cut from the headset's depth on its own thread:
+        // again every so often as the depth comes, with each new box, and
+        // at once for a new object.
         let outlined = self.outlined(senses).map(|t| t.id);
-        if senses.depth_changed || outlined != self.wire_track {
-            self.outline_due = true;
-            self.refit_due |= senses.depth_changed;
-            if outlined.is_none() && self.memory.is_none() {
-                self.mesh.clear();
-            }
+        if outlined != self.wire_track {
+            self.clear_outline();
             self.wire_track = outlined;
+            self.outline_due = true;
+        }
+        if senses.tracks_changed
+            || (senses.environment_changed && self.time - self.last_outline >= OUTLINE_INTERVAL)
+        {
+            self.outline_due = true;
         }
         self.request_outline(senses);
-        self.apply_outline(context);
+        self.apply_outline(context, &senses.head);
 
         if self.last_target_poll.elapsed() >= TARGET_POLL {
             self.last_target_poll = Instant::now();
@@ -615,7 +594,9 @@ impl Vision for RedEye {
         self.hud.target_size = self.memory.and_then(|m| m.size);
         let lost = self.memory.is_some() && self.matched().is_none();
         let opacity = if lost { LOST_OPACITY } else { 1.0 };
-        self.mesh.set_opacity(opacity * self.look.hud);
+        for mesh in &mut self.meshes {
+            mesh.set_opacity(opacity * self.look.hud);
+        }
         // The boot log, with what came up.
         let up = [
             senses.camera.is_some(),
@@ -668,10 +649,9 @@ impl Vision for RedEye {
                 look.tear,
             );
         }
-        // The outlined object's mesh where it is in the world, from this
-        // eye.
-        self.mesh
-            .draw(pass, &eye.eye, eye.fov, self.time, eye.linear_target);
+        // The outlined object's surface where this eye's depth senses it in
+        // the world, from this eye.
+        self.meshes[eye.index.min(1)].draw(pass, &eye.eye, eye.fov, self.time, eye.linear_target);
         // Each marked object's box or brackets and labels on a plane at its
         // depth, from where its frame saw it: on it in both eyes, and still
         // in the world as the head turns until the next detection.
@@ -752,10 +732,9 @@ impl Vision for RedEye {
 
     fn status(&self) -> String {
         format!(
-            "exposure {:.2}, fit {:.3?}, sliced depth {:.2?} m, plane {:.2} m, ranges {:.1?} | {:?}, sighting {:.1?}, fastest turn {:.0} deg/s",
+            "exposure {:.2}, outline depth {:.2?} m, plane {:.2} m, ranges {:.1?} | {:?}, sighting {:.1?}, fastest turn {:.0} deg/s",
             self.exposure,
-            self.fit.map(|f| (f.scale, f.offset)),
-            self.sliced_depth,
+            self.span,
             self.placement_distance,
             self.hud.ranges.values().collect::<Vec<_>>(),
             self.hud.targeting.phase(),
@@ -769,7 +748,9 @@ impl Vision for RedEye {
     fn destroy(self, context: &gpu::Context) {
         self.grade_pass.destroy(context);
         self.box_pass.destroy(context);
-        self.mesh.destroy(context);
+        for mesh in self.meshes {
+            mesh.destroy(context);
+        }
         self.effect_pass.destroy(context);
         self.frozen.destroy(context);
         self.hud_canvas.destroy(context);

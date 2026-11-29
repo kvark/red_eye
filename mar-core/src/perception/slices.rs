@@ -153,6 +153,15 @@ pub struct Anchor {
 }
 
 impl Anchor {
+    /// The world's own grid: at the base space's origin, along its axes.
+    /// Every object's lines then lie on one grid, wherever and whenever it
+    /// is outlined, and seen from most places the vertical planes are not
+    /// edge on, so their lines bend with the surface they cut.
+    pub const WORLD: Self = Self {
+        origin: [0.0; 3],
+        right: [1.0, 0.0, 0.0],
+    };
+
     /// At `origin`, across the view of a head at `head`: its right-hand
     /// axis, made level, so vertical slices stay upright when it rolls.
     pub fn facing(head: &Pose, origin: Vec3) -> Self {
@@ -322,10 +331,14 @@ pub fn object_fit(
 
 /// Spacing of slices across an object of `extent` metres from top to
 /// bottom: about a dozen, but neither finer than 2 cm, which the depth
-/// cannot resolve, nor coarser than 15 cm, which reads as a few stray
-/// lines rather than a shape.
+/// cannot resolve, nor coarser than 16 cm, which reads as a few stray
+/// lines rather than a shape. A power of two of centimetres, so that the
+/// world's grid at one spacing holds every line of the finer ones: an
+/// object that changes spacing, or two side by side, keep their lines
+/// where the world's grid has them.
 pub fn spacing(extent: f32) -> f32 {
-    (extent / 12.0).clamp(0.02, 0.15)
+    let centimetres = (extent / 12.0 * 100.0).clamp(2.0, 16.0);
+    centimetres.log2().round().exp2() / 100.0
 }
 
 #[cfg(test)]
@@ -537,8 +550,9 @@ mod tests {
 
     #[test]
     fn slices_space_with_the_object() {
-        assert_eq!(spacing(1.2), 0.1);
+        assert_eq!(spacing(1.2), 0.08);
+        assert_eq!(spacing(0.6), 0.04);
         assert_eq!(spacing(0.05), 0.02);
-        assert_eq!(spacing(10.0), 0.15);
+        assert_eq!(spacing(10.0), 0.16);
     }
 }

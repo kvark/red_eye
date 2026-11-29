@@ -49,10 +49,10 @@ checked before a decision depends on it.
   the chair in front of a headset on a desk. Its image is stored bottom
   row first: read top row first, every ray off the middle row met the
   depth of its mirror image (a toy at half a metre ranged at the wall
-  behind it). The app checks the layout against
-  Depth Anything along the same rays every five seconds and logs the
-  agreement of each reading (0.94 for the right one, 0.26 for the wrong);
-  `tools/env_depth.py` checks a dump's decoding.
+  behind it). Checked against Depth Anything along the same rays, the
+  readings agreed 0.94 for the right one and 0.26 for the wrong;
+  `tools/env_depth.py` checks a dump's decoding. RedEye's outline is cut
+  from it directly (TASKS.md item 6).
 - **Hand tracking** for input (pinch, punch-to-damage). No controllers are
   required.
 
@@ -334,8 +334,11 @@ Upgrades if quality demands them, in order of effort:
 
 **Depth.** Depth Anything V2 Small (Apache-2.0; DINOv2 ViT-S with a DPT
 head, 24.8M parameters), `onnx-community/depth-anything-v2-small`, gives
-relative inverse depth from the camera image for the wireframe
-([`perception::depth`](../src/perception/depth.rs)). `tools/fetch_depth.sh`
+relative inverse depth from the camera image
+([`perception::depth`](../src/perception/depth.rs)). It shaped RedEye's
+outline until the outline moved to the headset's depth, which is metric,
+per eye, fresh every frame and free; no app runs it now, and it stays
+with its tests for anything that needs depth aligned to the camera image. `tools/fetch_depth.sh`
 folds its ImageNet normalisation into the patch embedding, which is exact
 because that 14×14 convolution has no padding, so it takes D-FINE's 0..1
 RGB. At 224×168 (16×12 patches) it takes about 85 ms on the Quest 3S, at
@@ -521,7 +524,9 @@ no throttling.
 
 **The whole of RedEye** (November 2026): D-FINE-N, Depth Anything V2 Small
 at 2 Hz for the outline, the HUD, the mesh. The detection rate sets the
-frame rate, so a vision caps it (`Vision::detect_interval`):
+frame rate, so a vision caps it (`Vision::detect_interval`). Since then
+the outline is cut from the headset's depth and Depth Anything no longer
+runs; the rate without it at 5 Hz detection is still to measure:
 
 | Detection | Depth Anything | Render |
 |---|---|---|

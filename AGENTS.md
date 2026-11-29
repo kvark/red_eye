@@ -82,6 +82,7 @@ cargo clippy --target aarch64-linux-android -p mar-shell -p red-eye -- -D warnin
 cargo apk run --manifest-path red-eye/Cargo.toml --release --lib --no-logcat
 cargo apk run --manifest-path code-sight/Cargo.toml --release --lib --no-logcat   # CodeSight
 adb shell pm grant rust.code_sight_xr horizonos.permission.HEADSET_CAMERA
+adb shell "mkdir -p /data/local/tmp/code_sight && cp /data/local/tmp/red_eye/yolox_nano.safetensors /data/local/tmp/code_sight/"   # people and things as code
 adb shell pm grant rust.red_eye_xr horizonos.permission.HEADSET_CAMERA
 adb shell pm grant rust.red_eye_xr com.oculus.permission.USE_SCENE   # the headset's depth, for ranges
 adb shell pm grant rust.red_eye_xr android.permission.RECORD_AUDIO   # voice commands

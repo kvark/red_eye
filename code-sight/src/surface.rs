@@ -20,6 +20,7 @@ use blade_graphics as gpu;
 use mar_core::perception::environment::EnvironmentDepth;
 use mar_core::projection::{CameraModel, Pose, rotate, view_to_world, world_to_view};
 
+use crate::objects::{MAX_MARKS, Mark};
 use crate::rain::{Style, shader_source};
 
 /// Depth pixels between the mesh's points: all of the 160² grid, which
@@ -63,7 +64,10 @@ struct Params {
     depth_fov: [f32; 4],
     depth_size: [f32; 4],
     mesh: [f32; 4],
-    layer: [u32; 4],
+    counts: [u32; 4],
+    detect: [[f32; 4]; 3],
+    marks: [[f32; 4]; MAX_MARKS],
+    bands: [[f32; 4]; MAX_MARKS],
 }
 
 #[derive(blade_macros::ShaderData)]
@@ -168,7 +172,8 @@ impl SurfacePass {
     /// Draw for eye `index` (its depth layer, or the last one there is) at
     /// `eye` with the frustum `fov` (`[left, right, up, down]` angles in
     /// radians), the head at `head`. `luma` is the latest image of
-    /// `camera`, which the code reads the scene from.
+    /// `camera`, which the code reads the scene from. `marks` are the
+    /// objects to show as code, as detected with the head at `detected`.
     pub fn draw(
         &self,
         pass: &mut gpu::RenderCommandEncoder,
@@ -178,6 +183,8 @@ impl SurfacePass {
         fov: [f32; 4],
         head: &Pose,
         camera: &CameraModel,
+        marks: &[Mark],
+        detected: &Pose,
         style: &Style,
         time: f32,
         linear_target: bool,
@@ -198,6 +205,13 @@ impl SurfacePass {
         } else {
             0.0
         };
+        let marks = &marks[..marks.len().min(MAX_MARKS)];
+        let mut rects = [[0.0; 4]; MAX_MARKS];
+        let mut bands = [[0.0; 4]; MAX_MARKS];
+        for (i, m) in marks.iter().enumerate() {
+            rects[i] = m.rect;
+            bands[i] = [m.near, m.far, m.strength, 0.0];
+        }
         let mut pc = pass.with(&self.pipeline);
         pc.bind(
             0,
@@ -225,7 +239,10 @@ impl SurfacePass {
                     depth_fov: view.fov.map(f32::tan),
                     depth_size: [w as f32, h as f32, depth.near, far],
                     mesh: [columns as f32, rows as f32, STEP as f32, GAP],
-                    layer: [layer as u32 * w * h, 0, 0, 0],
+                    counts: [layer as u32 * w * h, marks.len() as u32, 0, 0],
+                    detect: camera.image_from_world(detected),
+                    marks: rects,
+                    bands,
                 },
                 depth: self.buffer.into(),
                 luma_texture: luma.0,

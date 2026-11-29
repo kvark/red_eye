@@ -393,8 +393,17 @@ Next:
 - See it worn: whether the code reads as on the surfaces; the seams where
   a curved object's facing crosses from one axis to the next; floors'
   flow snapping when the wearer turns past 45 degrees.
-- People and objects as code: the detector and depth (RedEye's outline cut)
-  give silhouettes to fill with dense, bright code, and outlines to trace.
+- People and objects as code: **first take done** (`objects.rs`). With a
+  detector in `/data/local/tmp/code_sight` (YOLOX-Nano: light enough to
+  keep 72 Hz at 10 Hz detection), each confirmed track is ranged through
+  the headset's depth over its box. A glyph cell is part of an object when
+  its middle falls in the box, as the camera saw it at detection, and
+  within a band around the object's depth. People are marked first and
+  strongest. Marked cells are code all over: standing code, drops at full
+  strength, paler. The wall seen past an object, inside its box, stays the
+  room's (GPU test: 32% of the object's cells lit, 3.6% of the wall past
+  it). Next: silhouettes from RedEye's outline cut rather than box and
+  depth band; trace outlines brighter.
 - A boot of its own (the view filling with code), built on RedEye's
   effects.
 - Tune on the headset: glyph size, density, how dark the world is, and the

@@ -52,8 +52,19 @@ struct Params {
     // them; the most two corners of a triangle may differ in depth (as a
     // ratio) before it is a gap between things rather than a surface.
     mesh: vec4<f32>,
-    // Where this eye's layer starts in `depth`, in values.
-    layer: vec4<u32>,
+    // Where this eye's layer starts in `depth`, in values; and how many
+    // marks there are.
+    counts: vec4<u32>,
+    // World to the camera image as it was when the marked objects were
+    // detected: rows giving [u s, v s, s].
+    detect_x: vec4<f32>,
+    detect_y: vec4<f32>,
+    detect_z: vec4<f32>,
+    // The marked objects: their boxes in that image, and the depths they
+    // span along the camera's axis with how strongly they show (near,
+    // far, strength, unused).
+    marks: array<vec4<f32>, 8>,
+    bands: array<vec4<f32>, 8>,
 }
 var<uniform> params: Params;
 
@@ -74,7 +85,7 @@ fn point_at(i: u32, j: u32) -> vec4<f32> {
     let step = u32(params.mesh.z);
     let x = min(i * step, u32(size.x) - 1u);
     let y = min(j * step, u32(size.y) - 1u);
-    let raw = depth[params.layer.x + y * u32(size.x) + x];
+    let raw = depth[params.counts.x + y * u32(size.x) + x];
     if raw < 0.0 || raw >= 1.0 {
         return vec4<f32>(0.0);
     }
@@ -144,6 +155,25 @@ fn image_uv(world: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(dot(params.image_x, p), dot(params.image_y, p)) / s;
 }
 
+// How much a point of the world is part of a marked object: in its box as
+// the camera saw it, at its depth.
+fn object_at(world: vec3<f32>) -> f32 {
+    let p = vec4<f32>(world, 1.0);
+    let s = dot(params.detect_z, p);
+    if s <= 0.0 {
+        return 0.0;
+    }
+    let uv = vec2<f32>(dot(params.detect_x, p), dot(params.detect_y, p)) / s;
+    var strength = 0.0;
+    for (var i = 0u; i < params.counts.y; i = i + 1u) {
+        let rect = params.marks[i];
+        let band = params.bands[i];
+        let inside = all(uv >= rect.xy) && all(uv <= rect.zw) && s >= band.x && s <= band.y;
+        strength = max(strength, select(0.0, band.z, inside));
+    }
+    return strength;
+}
+
 // The code on one step of cell sizes: cells `size` metres tall, on the
 // plane whose coordinates at the fragment are `plane`, along its axes
 // `axis_u` and `axis_v` in the world, which run `crowd` metres a pixel.
@@ -153,7 +183,7 @@ fn code_on(world: vec3<f32>, plane: vec2<f32>, axis_u: vec3<f32>, axis_v: vec3<f
     // The scene under the cell's middle, as the camera sees it.
     let middle = (floor(at) + 0.5) * cell - plane;
     let centre = world + axis_u * middle.x + axis_v * middle.y;
-    let scene = scene_at(image_uv(centre), 1.0 / params.grid.xy);
+    let scene = vec3<f32>(scene_at(image_uv(centre), 1.0 / params.grid.xy), object_at(centre));
     // Where a cell would be under a few pixels across, it fades out: a
     // surface seen edge on, or a seam between planes.
     let pixels = cell / max(crowd, vec2<f32>(1e-6));

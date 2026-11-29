@@ -68,9 +68,9 @@ const DEPTH_SIZE: [u32; 2] = [224, 168];
 /// display rate on a Quest 3S.
 const DEPTH_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Upper bound on detection rate: the 24 Hz target. Submitting faster would
-/// only take GPU time from the display.
-const DETECT_INTERVAL: Duration = Duration::from_millis(41);
+/// Upper bound on detection rate, unless a vision asks for less: the 24 Hz
+/// target. Submitting faster would only take GPU time from the display.
+pub const DETECT_INTERVAL: Duration = Duration::from_millis(41);
 
 /// Meganeura splits each network into this many queue submissions so the
 /// renderer's submissions can interleave. Two was best in DinoVision's
@@ -354,6 +354,13 @@ pub trait Vision: Sized {
         encoder: &mut gpu::CommandEncoder,
         senses: &Senses,
     );
+
+    /// The least time between frames offered to the detector: detection
+    /// takes GPU time from the display, and a vision that needs objects
+    /// less often keeps more of its frame rate.
+    fn detect_interval(&self) -> Duration {
+        DETECT_INTERVAL
+    }
 
     /// Depth along the camera's axis, in metres, of the plane camera-image
     /// overlays are placed on: they line up exactly with things at that
@@ -924,7 +931,7 @@ impl<V: Vision> Shell<V> {
             }
             // Offer the frame to the models; a busy one drops it.
             if let Some(worker) = &self.detector
-                && self.last_detect.elapsed() >= DETECT_INTERVAL
+                && self.last_detect.elapsed() >= self.vision.detect_interval()
                 && worker.submit(camera_frame)
             {
                 self.last_detect = Instant::now();

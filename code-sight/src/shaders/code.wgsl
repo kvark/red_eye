@@ -87,8 +87,9 @@ fn scene_at(centre: vec2<f32>, step: vec2<f32>) -> vec2<f32> {
 // counting down the flow), in display-referred premultiplied colour.
 // `seed` sets one grid apart from another; drops come round again every
 // so many rows, so a grid can run on without end; `scene` is the edge and
-// light under the cell, as `scene_at` reads them.
-fn code_cells(at: vec2<f32>, seed: u32, scene: vec2<f32>) -> vec4<f32> {
+// light under the cell, as `scene_at` reads them, and how much the cell is
+// part of a marked object: objects are code all over, brighter and paler.
+fn code_cells(at: vec2<f32>, seed: u32, scene: vec3<f32>) -> vec4<f32> {
     let t = params.grid.z;
     let whole = vec2<i32>(floor(at));
     // Signed cells, hashed by their bits, with the grid's seed mixed in.
@@ -119,10 +120,12 @@ fn code_cells(at: vec2<f32>, seed: u32, scene: vec2<f32>) -> vec4<f32> {
 
     // Rain shows the scene: faint over flat dark, full over edges and
     // light. Edges also stand as code of their own, flickering slowly.
-    let edge = scene.x;
-    let light = scene.y;
+    let object = scene.z;
+    let edge = max(scene.x, object);
+    let light = max(scene.y, object);
     let rain = trail * (0.12 + 0.88 * max(edge, 0.6 * light));
-    let standing = params.head.a * edge * (0.5 + 0.5 * hash(vec3<u32>(cell, u32(t * 3.0))));
+    let flicker = 0.5 + 0.5 * hash(vec3<u32>(cell, u32(t * 3.0)));
+    let standing = max(params.head.a * edge, 0.75 * object) * flicker;
     let strength = max(rain, standing);
     let lead = head * (0.4 + 0.6 * max(edge, light));
     // Most cells show nothing at any moment: skip their strokes, the
@@ -138,7 +141,7 @@ fn code_cells(at: vec2<f32>, seed: u32, scene: vec2<f32>) -> vec4<f32> {
 
     let body = ink * strength;
     let tip = ink * lead;
-    let rgb = params.trail.rgb * body + params.head.rgb * tip;
+    let rgb = mix(params.trail.rgb, params.head.rgb, 0.35 * object) * body + params.head.rgb * tip;
     return vec4<f32>(rgb, clamp(body + tip, 0.0, 1.0));
 }
 
@@ -159,5 +162,5 @@ fn code_at(uv: vec2<f32>) -> vec4<f32> {
     let size = params.grid.xy;
     let at = uv * size;
     let scene = scene_at((floor(at) + 0.5) / size, 1.0 / size);
-    return finish(code_cells(at, 0u, scene));
+    return finish(code_cells(at, 0u, vec3<f32>(scene, 0.0)));
 }

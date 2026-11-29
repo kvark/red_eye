@@ -15,6 +15,7 @@
 //! ```
 
 pub mod look;
+pub mod objects;
 pub mod rain;
 pub mod surface;
 

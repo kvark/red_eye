@@ -5,6 +5,7 @@
 //! ```
 
 use blade_graphics as gpu;
+use code_sight::objects::Mark;
 use code_sight::rain::{RainPass, Style};
 use code_sight::surface::SurfacePass;
 use mar_core::frame::{Eye, Frame};
@@ -120,23 +121,24 @@ fn the_code_is_green_and_follows_the_scene() {
     pass.destroy(&context);
 }
 
-/// The headset's depth of a wall `distance` metres ahead of the origin,
-/// facing it, for both eyes from the origin, 90 degrees across: sensed in
-/// layer `l` only where `sensed(l, u)` says, `u` across the image.
-fn wall_depth(distance: f32, sensed: impl Fn(usize, f32) -> bool) -> EnvironmentDepth {
+/// The headset's depth for both eyes from the origin, looking down -z, 90
+/// degrees across: in layer `l` at `u, v` (across and down the image), the
+/// distance ahead `distance(l, u, v)` gives, or nothing sensed.
+fn depth_image(distance: impl Fn(usize, f32, f32) -> Option<f32>) -> EnvironmentDepth {
     let quarter = std::f32::consts::FRAC_PI_4;
     let view = DepthView {
         pose: Pose::IDENTITY,
         fov: [-quarter, quarter, quarter, -quarter],
     };
     let (w, h) = (64usize, 64usize);
-    // Stored as an OpenGL depth buffer with near 0.1 and no far plane.
-    let stored = 1.0 - 0.1 / distance;
     let raw = (0..2 * w * h)
         .map(|i| {
-            let (layer, x) = (i / (w * h), i % w);
+            let (layer, y, x) = (i / (w * h), i / w % h, i % w);
             let u = (x as f32 + 0.5) / w as f32;
-            if sensed(layer, u) { stored } else { 1.0 }
+            let v = (y as f32 + 0.5) / h as f32;
+            // Stored as an OpenGL depth buffer with near 0.1 and no far
+            // plane.
+            distance(layer, u, v).map_or(1.0, |z| 1.0 - 0.1 / z)
         })
         .collect();
     EnvironmentDepth {
@@ -148,6 +150,12 @@ fn wall_depth(distance: f32, sensed: impl Fn(usize, f32) -> bool) -> Environment
     }
 }
 
+/// A wall `distance` metres ahead of the origin, facing it, sensed in
+/// layer `l` only where `sensed(l, u)` says, `u` across the image.
+fn wall_depth(distance: f32, sensed: impl Fn(usize, f32) -> bool) -> EnvironmentDepth {
+    depth_image(|layer, u, _| sensed(layer, u).then_some(distance))
+}
+
 /// The surfaces' code as the app draws it for one eye.
 struct Surfaces<'a> {
     pass: &'a mut SurfacePass,
@@ -155,6 +163,7 @@ struct Surfaces<'a> {
     frame: &'a Frame,
     model: CameraModel,
     depth: &'a EnvironmentDepth,
+    marks: &'a [Mark],
     index: usize,
     head: Pose,
     time: f32,
@@ -180,6 +189,8 @@ impl Overlay for Surfaces<'_> {
             fov,
             &self.head,
             &self.model,
+            self.marks,
+            &self.head,
             &style,
             self.time,
             linear,
@@ -193,6 +204,17 @@ impl Overlay for Surfaces<'_> {
 /// even grey scene: the rendered pixels and their width.
 fn render_surfaces(
     depth: &EnvironmentDepth,
+    index: usize,
+    head: Pose,
+    time: f32,
+) -> (Vec<u8>, u32) {
+    render_marked(depth, &[], index, head, time)
+}
+
+/// [`render_surfaces`] with objects marked.
+fn render_marked(
+    depth: &EnvironmentDepth,
+    marks: &[Mark],
     index: usize,
     head: Pose,
     time: f32,
@@ -217,6 +239,7 @@ fn render_surfaces(
         frame: &frame,
         model,
         depth,
+        marks,
         index,
         head,
         time,
@@ -341,4 +364,58 @@ fn the_code_keeps_its_density_on_screen() {
     let (near, far) = (fineness(1.0), fineness(4.0));
     let ratio = near / far;
     assert!((0.5..=2.0).contains(&ratio), "near {near}, far {far}");
+}
+
+/// A marked object is code all over: a box a metre off in front of a wall
+/// at 2.5 m, marked at its depth, lights up far more of its cells than the
+/// wall does, even the wall seen past it inside its mark.
+#[test]
+#[ignore = "requires a working GPU context"]
+fn marked_objects_are_code_all_over() {
+    // The box over the middle fifth of the view.
+    let inside = |u: f32, v: f32| (0.4..0.6).contains(&u) && (0.4..0.6).contains(&v);
+    let depth = depth_image(|_, u, v| Some(if inside(u, v) { 1.0 } else { 2.5 }));
+    // Marked over a wider area, at the box's depth only.
+    let marks = [Mark {
+        rect: [0.3, 0.3, 0.7, 0.7],
+        near: 0.7,
+        far: 1.3,
+        strength: 1.0,
+    }];
+    let (mut object, mut object_n, mut past, mut past_n, mut room, mut room_n) = (0, 0, 0, 0, 0, 0);
+    for time in [0.4f32, 1.9, 3.3] {
+        let (pixels, w) = render_marked(&depth, &marks, 0, Pose::IDENTITY, time);
+        for (i, g) in green(&pixels).into_iter().enumerate() {
+            let (u, v) = (
+                (i as u32 % w) as f32 / w as f32,
+                (i as u32 / w) as f32 / w as f32,
+            );
+            let lit = (g > 60) as u32;
+            // Away from the box's edges, where cells straddle both.
+            let inner = (0.43..0.57).contains(&u) && (0.43..0.57).contains(&v);
+            let in_mark = (0.32..0.68).contains(&u) && (0.32..0.68).contains(&v);
+            let clear = !(0.37..0.63).contains(&u) || !(0.37..0.63).contains(&v);
+            if inner {
+                object += lit;
+                object_n += 1;
+            } else if in_mark && clear {
+                past += lit;
+                past_n += 1;
+            } else if !in_mark {
+                room += lit;
+                room_n += 1;
+            }
+        }
+    }
+    let share = |lit: u32, n: u32| lit as f32 / n.max(1) as f32;
+    let (object, past, room) = (
+        share(object, object_n),
+        share(past, past_n),
+        share(room, room_n),
+    );
+    assert!(object > 3.0 * past, "object {object}, wall past it {past}");
+    assert!(
+        past < 2.0 * room + 0.02,
+        "the wall past it is marked: {past} vs {room}"
+    );
 }

@@ -46,7 +46,7 @@ is a crate implementing `mar_shell::Vision`, built into an APK of its own.
 | `mar-core/src/voice/` | Voice commands: utterance detection, Moonshine-tiny through Meganeura's ONNX importer, decoding constrained to the command grammar |
 | `mar-core/src/hud/` | HUD building blocks: the egui canvas composited per eye, monospace text as one quad batch (`grid.rs`, copied from Starcom; keep close to it), text effects |
 | `mar-core/assets/fonts/` | Share Tech Mono (SIL OFL), the HUD face, with its licence |
-| `mar-core/examples/` | `preview` (grade presets), `detect` (detector on an image), `voice` (commands in WAVs), `onnx_check` (an export against onnxruntime) |
+| `mar-core/examples/` | `preview` (grade presets), `detect` (detector on an image), `voice` (commands in WAVs), `onnx_check` (an export against onnxruntime), `slice_views` (an outlined object's slices from three viewpoints) |
 | `mar-core/tests/` | GPU tests (`#[ignore]`, run on lavapipe or a real device), and models against onnxruntime references (need `ref/`) |
 | `mar-shell/src/lib.rs` | The `Vision` trait and the XR app: session and frames, passthrough, environment depth, the model threads, focus, rates |
 | `mar-shell/src/camera.rs` | The Camera2 passthrough camera and its calibration |

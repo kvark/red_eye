@@ -254,8 +254,9 @@ because the lines come from interpolated values.
 
 **Status: ready**, unless noted.
 
-- Data scroll with code-listing text (M2): our own pseudo-assembly
-  scrolling through the grid.
+- Data scroll with code-listing text (M2): **done**. Made-up instructions
+  of a made-up machine, from a hash of the line number, scroll up under
+  the analysis block four lines a second, the newest typing out.
 - Boot, damage and shutdown (M12, M13): **first take done**
   (`red-eye/src/effects.rs`, `render::EffectPass`). A boot opens the view
   from a dot to a line to the whole view, as a picture tube turns on, with
@@ -278,7 +279,9 @@ because the lines come from interpolated values.
     the camera image does not match the compositor's map of passthrough
     brightness: match them, or tear only the HUD;
   - real self-tests in the log: model load times, GPU timing.
-- Compass rose from head yaw (M11).
+- Heading tape from head yaw (M11): **done**. Top centre, ten degrees a
+  tick across forty either way, every thirtieth labelled, from the way the
+  head faced when the session began (the headset knows no north).
 - Acquisition inset (M4): **done** (`inset.rs`, `GradePass::draw_inset`).
   On a new lock, the next camera frame is frozen, cropped to the target
   with room around it, and shown in a framed panel bottom right under

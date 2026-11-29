@@ -594,6 +594,7 @@ impl Vision for RedEye {
             self.inset = None;
         }
         self.hud.inset = self.inset.map(|(_, at)| time - at);
+        self.hud.heading = Some(crate::hud::view::heading(&senses.head));
 
         // The target, where it is from the head now; its mesh faint while
         // it is lost.

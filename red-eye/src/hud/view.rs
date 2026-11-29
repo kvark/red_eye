@@ -111,6 +111,9 @@ pub struct Hud {
     /// While booting: seconds since the boot began, and whether the
     /// camera, the headset's depth and the detector are up.
     pub boot: Option<(f32, [bool; 3])>,
+    /// Where the head faces, degrees from the session's start, for the
+    /// heading tape; `None` hides it.
+    pub heading: Option<f32>,
     /// Seconds since the acquisition inset froze, while it is up: the app
     /// draws the image in [`crate::inset::RECT`], the HUD its frame and
     /// caption.
@@ -203,6 +206,37 @@ fn digit(row: u32, column: u32, tick: u32) -> char {
     h = h.wrapping_mul(0x2C1B_3C6D);
     h ^= h >> 12;
     char::from(b'0' + (h % 10) as u8)
+}
+
+/// Where the head faces, in degrees clockwise seen from above, 0..360,
+/// from the way it faced when the session began (OpenXR's -z): the
+/// headset knows no north.
+pub fn heading(head: &mar_core::projection::Pose) -> f32 {
+    let ahead = mar_core::projection::rotate(head.orientation, [0.0, 0.0, -1.0]);
+    ahead[0].atan2(-ahead[2]).to_degrees().rem_euclid(360.0)
+}
+
+/// Line `n` of the data scroll: a made-up instruction of a made-up
+/// machine, its address and its operands, the same every time.
+fn listing(n: u32) -> String {
+    const OPS: [&str; 16] = [
+        "MOV", "ADD", "SUB", "CMP", "JMP", "JNZ", "LDR", "STR", "XOR", "AND", "ORR", "SHL", "SHR",
+        "CALL", "PUSH", "POP",
+    ];
+    let mut h = n.wrapping_mul(0x9E37_79B9) ^ 0x5bd1_e995;
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    let op = OPS[(h & 15) as usize];
+    let (a, b) = ((h >> 4) & 7, (h >> 7) & 7);
+    let value = (h >> 10) & 0xFFF;
+    let operands = match op {
+        "JMP" | "JNZ" | "CALL" => format!("{:04X}", value),
+        "PUSH" | "POP" => format!("R{a}"),
+        _ if h & (1 << 30) != 0 => format!("R{a}, #{:03X}", value),
+        _ => format!("R{a}, R{b}"),
+    };
+    format!("{:04X}  {op:<4} {operands}", (n * 4) & 0xFFFF)
 }
 
 fn digits(row: u32, groups: u32, tick: u32) -> String {
@@ -526,6 +560,54 @@ impl Hud {
             log.finish(ui);
         }
 
+        // Top centre: the heading tape, ten degrees a tick across forty
+        // either way, every thirtieth labelled, a caret on the heading.
+        if let Some(heading) = self.heading {
+            let mut tape = Writer::new(ui, &mut self.small, small);
+            let (centre, y) = (at(0.5, 0.0), at(0.0, 0.03).y);
+            let reach = 40.0;
+            let half = w * 0.15;
+            let first = ((heading - reach) / 10.0).ceil() as i32 * 10;
+            for mark in (first..=(heading + reach) as i32).step_by(10) {
+                let x = centre.x + (mark as f32 - heading) / reach * half;
+                let long = mark.rem_euclid(30) == 0;
+                let tick = if long { row * 0.6 } else { row * 0.3 };
+                tape.line(pos2(x, y), pos2(x, y + tick), 1.0, DIM);
+                if long {
+                    let label = format!("{:03}", mark.rem_euclid(360));
+                    let width = tape.cell.x * 3.0;
+                    tape.write(ui, pos2(x - width * 0.5, y + row * 0.7), &label, DIM);
+                }
+            }
+            let caret = pos2(centre.x, y - row * 0.15);
+            tape.line(caret, caret + vec2(-row * 0.3, -row * 0.35), 1.5, TEXT);
+            tape.line(caret, caret + vec2(row * 0.3, -row * 0.35), 1.5, TEXT);
+            tape.finish(ui);
+        }
+
+        // Left, under the analysis: a listing scrolling up, four lines a
+        // second, the newest typing out.
+        {
+            let mut scroll = Writer::new(ui, &mut self.small, small);
+            let origin = at(0.04, 0.24);
+            let lines = 8;
+            let rate = 4.0;
+            let newest = (now * rate) as u32;
+            let typing = (now * rate).fract() / rate;
+            for i in 0..lines {
+                let n = (newest + i).saturating_sub(lines - 1);
+                let l = listing(n);
+                let at = origin + vec2(0.0, row * i as f32);
+                if i == lines - 1 {
+                    let typed = Typewriter::new(l.as_str());
+                    scroll.write(ui, at, typed.visible(typing * 4.0), DIM);
+                } else {
+                    scroll.write(ui, at, &l, DIM);
+                }
+            }
+            scroll.finish(ui);
+        }
+
         // The acquisition inset's frame, brackets at its corners, and its
         // caption typed out under it.
         if let Some(elapsed) = self.inset {
@@ -577,6 +659,36 @@ impl Hud {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_heading_turns_clockwise_from_where_the_session_began() {
+        use mar_core::projection::Pose;
+        // Turned about +y by `degrees`, which is to the left.
+        let turned = |degrees: f32| {
+            let half = degrees.to_radians() * 0.5;
+            Pose {
+                orientation: [0.0, half.sin(), 0.0, half.cos()],
+                position: [0.0; 3],
+            }
+        };
+        assert!(heading(&turned(0.0)).abs() < 1e-3);
+        assert!(
+            (heading(&turned(-90.0)) - 90.0).abs() < 1e-3,
+            "right is 090"
+        );
+        assert!((heading(&turned(90.0)) - 270.0).abs() < 1e-3, "left is 270");
+        assert!((heading(&turned(180.0)) - 180.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_listing_is_made_up_and_the_same_every_time() {
+        assert_eq!(listing(7), listing(7));
+        assert_ne!(listing(7), listing(8));
+        // An address, then an instruction.
+        let line = listing(12);
+        assert!(line.starts_with("0030  "), "{line}");
+        assert!(line.len() > 10 && line.is_ascii(), "{line}");
+    }
 
     #[test]
     fn churn_is_deterministic_and_changes_with_time() {
